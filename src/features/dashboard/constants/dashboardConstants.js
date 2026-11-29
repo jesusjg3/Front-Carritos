@@ -3,11 +3,7 @@
  * Evita magic strings y centraliza configuraciones de estados, textos y mapas.
  */
 
-// Roles de usuario en el sistema
-export const USER_ROLES = Object.freeze({
-  PASAJERO: "pasajero",
-  CONDUCTOR: "conductor",
-});
+export { USER_ROLES } from "../../../core/constants/roles";
 
 // Estados y fases del ciclo de vida de un viaje
 export const TRIP_STATUS = Object.freeze({
@@ -19,15 +15,31 @@ export const TRIP_STATUS = Object.freeze({
   FINISHED: "finished",
   CANCELADO: "cancelado",
   CANCELLED: "cancelled",
+  EXPIRADO: "expirado",
+  EXPIRED: "expired",
 });
 
+// Mirrors Back-Carritos State model constants (REQUESTED..CANCELLED).
 export const TRIP_STATE_IDS = Object.freeze({
-  PENDING: 1,
+  REQUESTED: 1,
   ACCEPTED: 2,
-  ARRIVED: 3,
+  FINISHED: 3,
   IN_PROGRESS: 4,
-  COMPLETED: 5,
-  CANCELLED: 6,
+  CANCELLED: 5,
+  EXPIRED: 6,
+});
+
+export const TRIP_EXPIRED_LABEL = "Solicitud expirada";
+export const TRIP_EXPIRED_ALERT_TITLE = "Solicitud expirada";
+export const TRIP_EXPIRED_EVENT = ".TripExpired";
+export const TRIP_REQUEST_RETRIED_EVENT = ".TripRequestRetried";
+export const NEW_TRIP_REQUEST_EVENT = ".NewTripRequest";
+
+// Passenger status inside a trip (pivot.status) as sent by the backend.
+export const PASSENGER_STATUS = Object.freeze({
+  BOARDED: "boarded",
+  CANCELLED: "cancelled",
+  DROPPED_OFF: "dropped_off",
 });
 
 // Eventos de WebSocket recibidos a través de Laravel Echo
@@ -70,6 +82,7 @@ export const DISCONNECT_TEXTS = Object.freeze({
   MODAL_PLACEHOLDER: "Ej. Terminé mi turno, Problema mecánico...",
   DEFAULT_ERROR: "No se pudo solicitar la desconexión.",
   CONNECTION_ERROR: "Error de conexión al servidor.",
+  CANCEL_WAITING: "Dejar de esperar",
 });
 
 // Cadenas de texto para cancelación de viajes
@@ -118,3 +131,5 @@ export const IDLE_TEXTS = Object.freeze({
   SELECT_DESTINATION: "Seleccionar Destino...",
 });
 
+
+export const NEARBY_ERROR_TITLE = "Conductores cercanos";

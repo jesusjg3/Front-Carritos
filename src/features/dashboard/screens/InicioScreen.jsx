@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useEffect, useRef, useCallback } from "react";
 import { useTheme } from "react-native-paper";
 import { useAppContext } from "../../../shared/contexts/AppContext";
 import { useLocationLogic } from "../../../shared/hooks/useLocationLogic";
@@ -6,9 +6,9 @@ import { useTripLifecycle } from "../../../shared/hooks/useTripLifecycle";
 import { useDestinations } from "../../../shared/hooks/useDestinations";
 import { useDriverLocation } from "../../../shared/hooks/useDriverLocation";
 import { useNearbyDrivers } from "../../../shared/hooks/useNearbyDrivers";
-import { USER_ROLES, CONTACT_TEXTS } from "../constants/dashboardConstants";
+import { USER_ROLES, CONTACT_TEXTS, NEARBY_ERROR_TITLE } from "../constants/dashboardConstants";
 import { useUnifiedMapBrain } from "../hooks/useUnifiedMapBrain";
-import { useDriverDisconnect } from "../hooks/useDriverDisconnect";
+import { useDriverDisconnectContext } from "../contexts/DriverDisconnectContext";
 import { useTripBooking } from "../hooks/useTripBooking";
 import { useTripCancellation } from "../hooks/useTripCancellation";
 import { useModalTabsLock } from "../hooks/useModalTabsLock";
@@ -29,15 +29,15 @@ export default function InicioScreen() {
 
   const isPasajero = user?.role === USER_ROLES.PASAJERO;
   const isConductor = user?.role === USER_ROLES.CONDUCTOR;
-  const [isOnline, setIsOnline] = useState(isConductor);
+  const disconnectState = useDriverDisconnectContext();
+  const { isOnline } = disconnectState;
 
   const lifecycle = useTripLifecycle(user, token, isOnline, isPasajero);
   const { ubicacion } = useLocationLogic(user, isPasajero);
   const destinationState = useDestinations(user, isPasajero);
   useDriverLocation(user, token, isOnline, ubicacion);
-  const { nearbyDrivers } = useNearbyDrivers(user, token, ubicacion, isPasajero && !lifecycle.isSearching && !lifecycle.activeTrip);
+  const { nearbyDrivers, error: nearbyDriversError } = useNearbyDrivers(user, token, ubicacion, isPasajero && !lifecycle.isSearching && !lifecycle.activeTrip);
 
-  const disconnectState = useDriverDisconnect({ user, token, isConductor, showAlert, setIsOnline });
   const bookingState = useTripBooking({ ubicacion, destinos: destinationState.destinos, requestTrip: lifecycle.requestTrip, showAlert });
   const cancellationState = useTripCancellation({ isConductor, lifecycle, showAlert });
 
@@ -46,6 +46,10 @@ export default function InicioScreen() {
     ubicacion, nearbyDrivers, destinos: destinationState.destinos, isConductor, isPasajero, isOnline, theme,
     onDoubleTapDestination: bookingState.setDestinoSeleccionado,
   });
+
+  useEffect(() => {
+    if (nearbyDriversError) showAlert(NEARBY_ERROR_TITLE, nearbyDriversError, "warning");
+  }, [nearbyDriversError]);
 
   useEffect(() => {
     if (lifecycle.tripToRate) bookingState.setDestinoSeleccionado(null);
@@ -69,7 +73,9 @@ export default function InicioScreen() {
     closeAllModals, setTabsLocked, setTabsLockCloseHandler,
   });
 
-  if (disconnectState.isWaitingDisconnect) return <WaitingDisconnectView />;
+  if (disconnectState.isWaitingDisconnect) {
+    return <WaitingDisconnectView onCancel={disconnectState.handleCancelWaiting} />;
+  }
 
   if (lifecycle.isSearching) {
     return (
@@ -77,7 +83,9 @@ export default function InicioScreen() {
         ubicacion={ubicacion}
         requestAttempt={lifecycle.requestAttempt}
         destinoSeleccionado={bookingState.destinoSeleccionado}
-        onCancelSearch={() => { lifecycle.cancelTrip(); bookingState.setDestinoSeleccionado(null); }}
+        onCancelSearch={async () => {
+          if (await lifecycle.cancelTrip()) bookingState.setDestinoSeleccionado(null);
+        }}
       />
     );
   }

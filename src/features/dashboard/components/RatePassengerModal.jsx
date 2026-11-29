@@ -3,7 +3,7 @@ import { View, StyleSheet, TouchableOpacity, TextInput } from 'react-native';
 import { useTheme, Text, Divider } from 'react-native-paper';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { API_ROUTES } from '../../../Config/Routes';
+import { useSubmitTripRating } from '../hooks/useSubmitTripRating';
 import { useAppContext } from '../../../shared/contexts/AppContext';
 import { SHADOWS, BORDER_RADIUS } from '../../../core/constants/theme';
 import AppModal from '../../../shared/components/AppModal';
@@ -11,10 +11,14 @@ import StarRating from '../../../shared/components/StarRating';
 
 export default function RatePassengerModal({ visible, trip, onDismiss, onRateSuccess }) {
     const theme = useTheme();
-    const { token, showAlert } = useAppContext();
+    const { showAlert } = useAppContext();
     const [rating, setRating] = useState(5);
     const [comment, setComment] = useState('');
-    const [loading, setLoading] = useState(false);
+    const { loading, submitRating } = useSubmitTripRating({
+        onDismiss,
+        onRateSuccess,
+        logContext: 'Error al enviar calificación de pasajero:',
+    });
     const [isFocused, setIsFocused] = useState(false);
 
     const getRatingLabel = (score) => {
@@ -52,35 +56,7 @@ export default function RatePassengerModal({ visible, trip, onDismiss, onRateSuc
             return;
         }
 
-        setLoading(true);
-        try {
-            const response = await fetch(`${API_ROUTES.TRIPS}/${trip.id}/rate`, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json'
-                },
-                body: JSON.stringify({
-                    score: rating,
-                    comment: comment
-                })
-            });
-
-            if (response.ok) {
-                showAlert("Calificación Enviada", "¡Gracias por tus comentarios!", "success");
-                if (onRateSuccess) onRateSuccess();
-            } else {
-                const data = await response.json();
-                showAlert("Error", "Error al enviar calificación: " + (data.error || "Desconocido"), "error");
-            }
-        } catch (errorObject) {
-            console.error("Error al enviar calificación de pasajero:", errorObject);
-            showAlert("Error de Conexión", "No se pudo enviar la calificación por problemas de conexión.", "error");
-        } finally {
-            setLoading(false);
-            if (onDismiss) onDismiss();
-        }
+        submitRating(trip, rating, comment);
     };
 
     const statusConfig = getRatingStatusConfig(rating);

@@ -1,9 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import axios from "axios";
 import { API_ROUTES } from "../../Config/Routes";
+import { authorizedFetch, parseJsonBody, getApiErrorMessage } from "../../core/services/authorizedFetch";
+import { isUserPassenger } from "../../core/utils/normalization";
 import { createEcho } from "../../core/services/echo";
 import { DEFAULT_RADAR_RADIUS_KM } from "../../features/dashboard/constants/dashboardConstants";
 import { calculateDistanceBetweenCoordinates } from "../../features/dashboard/utils/geoUtils";
+
+const NEARBY_QUERY_RADIUS_KM = 10;
+const NEARBY_REFRESH_INTERVAL_MS = 30 * 1000;
+const NEARBY_LOAD_ERROR_MESSAGE = "No se pudieron cargar los conductores cercanos.";
 
 const RADAR_RADIUS_KM =
   Number(process.env.EXPO_PUBLIC_RADAR_RADIUS_KM) || DEFAULT_RADAR_RADIUS_KM;
@@ -22,19 +27,20 @@ export const useNearbyDrivers = (
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const latestLocation = useRef(currentLocation);
+  const isAuthenticated = Boolean(token);
 
   useEffect(() => {
     latestLocation.current = currentLocation;
   }, [currentLocation]);
 
   useEffect(() => {
-    if (!user?.id || user.role !== "pasajero" || !token || !isActive) {
+    if (!user?.id || !isUserPassenger(user) || !isAuthenticated || !isActive) {
       setNearbyDrivers([]);
       return;
     }
 
     // Esta suscripción no debe reiniciarse cada vez que cambia el GPS.
-    const echoInstance = createEcho(token);
+    const echoInstance = createEcho();
     const driversChannel = echoInstance.private("drivers.live");
 
     driversChannel.listen(".DriverGlobalLocationUpdated", (eventPayload) => {
@@ -113,36 +119,34 @@ export const useNearbyDrivers = (
     return () => {
       if (echoInstance) echoInstance.disconnect();
     };
-  }, [user?.id, user?.role, token, isActive]);
+  }, [user?.id, user?.role, isAuthenticated, isActive]);
 
   const fetchNearbyDrivers = useCallback(async () => {
     const locationCoordinates = latestLocation.current;
     if (
       !locationCoordinates?.latitude ||
       !locationCoordinates?.longitude ||
-      !token
+      !isAuthenticated
     ) {
       return;
     }
 
     try {
       setLoading(true);
-      setError(null);
 
-      const response = await axios.get(API_ROUTES.NEARBY_DRIVERS, {
-        params: {
-          latitude: locationCoordinates.latitude,
-          longitude: locationCoordinates.longitude,
-          radius: 10,
-        },
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
+      const queryString = new URLSearchParams({
+        latitude: locationCoordinates.latitude,
+        longitude: locationCoordinates.longitude,
+        radius: NEARBY_QUERY_RADIUS_KM,
       });
+      const response = await authorizedFetch(`${API_ROUTES.NEARBY_DRIVERS}?${queryString}`);
+      const responseData = await parseJsonBody(response);
+      if (!response.ok) {
+        throw new Error(getApiErrorMessage(responseData, NEARBY_LOAD_ERROR_MESSAGE));
+      }
 
-      if (response.data && Array.isArray(response.data.drivers)) {
-        const mappedDrivers = response.data.drivers.map((driverCandidate) => ({
+      if (Array.isArray(responseData?.drivers)) {
+        const mappedDrivers = responseData.drivers.map((driverCandidate) => ({
           ...driverCandidate,
           last_update: driverCandidate.updated_at
             ? new Date(driverCandidate.updated_at).getTime()
@@ -174,16 +178,15 @@ export const useNearbyDrivers = (
           previousDrivers.length ? [] : previousDrivers,
         );
       }
+      setError(null);
     } catch (errorObject) {
-      console.error(
-        "Error al obtener conductores cercanos:",
-        errorObject.response?.data || errorObject.message,
-      );
-      setError(errorObject.message);
+      console.error("Error al obtener conductores cercanos:", errorObject);
+      // The previous error stays set until a fetch succeeds, so consumers see one transition per outage.
+      setError(errorObject.message || NEARBY_LOAD_ERROR_MESSAGE);
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [isAuthenticated]);
 
   const hasLocation = Boolean(
     currentLocation?.latitude && currentLocation?.longitude,
@@ -192,8 +195,8 @@ export const useNearbyDrivers = (
   useEffect(() => {
     if (
       !user?.id ||
-      user.role !== "pasajero" ||
-      !token ||
+      !isUserPassenger(user) ||
+      !isAuthenticated ||
       !isActive ||
       !hasLocation
     ) {
@@ -201,10 +204,10 @@ export const useNearbyDrivers = (
     }
 
     fetchNearbyDrivers();
-    const refreshInterval = setInterval(fetchNearbyDrivers, 30000);
+    const refreshInterval = setInterval(fetchNearbyDrivers, NEARBY_REFRESH_INTERVAL_MS);
 
     return () => clearInterval(refreshInterval);
-  }, [user?.id, user?.role, token, isActive, hasLocation, fetchNearbyDrivers]);
+  }, [user?.id, user?.role, isAuthenticated, isActive, hasLocation, fetchNearbyDrivers]);
 
   // Limpieza local independiente del currentLocation para que no se reinicie el intervalo
   useEffect(() => {

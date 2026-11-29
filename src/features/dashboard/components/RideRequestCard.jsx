@@ -6,7 +6,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { SHADOWS, BORDER_RADIUS } from '../../../core/constants/theme';
 import { getUserInitials } from '../../../core/utils/stringUtils';
 
-export default function RideRequestCard({ request, onAccept, onReject }) {
+export default function RideRequestCard({ request, onAccept, onReject, isBusy = false }) {
     const theme = useTheme();
     const [secondsLeft, setSecondsLeft] = useState(0);
 
@@ -119,6 +119,7 @@ export default function RideRequestCard({ request, onAccept, onReject }) {
                     <TouchableOpacity
                         style={[styles.actionButton, styles.acceptPill, { backgroundColor: theme.colors.success }]}
                         onPress={onAccept}
+                        disabled={isBusy}
                         activeOpacity={0.85}
                     >
                         <LinearGradient

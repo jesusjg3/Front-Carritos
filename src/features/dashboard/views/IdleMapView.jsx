@@ -24,6 +24,7 @@ function IdleDriverRequestsList({
   requestQueue,
   onAcceptRequest,
   onRejectRequest,
+  isBusy,
 }) {
   if (!requestQueue || requestQueue.length === 0) {
     return null;
@@ -42,6 +43,7 @@ function IdleDriverRequestsList({
             request={rideRequestItem}
             onAccept={() => onAcceptRequest(rideRequestItem)}
             onReject={() => onRejectRequest(rideRequestItem)}
+            isBusy={isBusy}
           />
         ))}
       </ScrollView>
@@ -151,6 +153,7 @@ export default function IdleMapView({
           requestQueue={lifecycle.requestQueue}
           onAcceptRequest={lifecycle.handleAcceptRequest}
           onRejectRequest={lifecycle.handleRejectRequest}
+          isBusy={lifecycle.isActionInFlight}
         />
       )}
 

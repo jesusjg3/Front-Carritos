@@ -57,6 +57,7 @@ export default function ActiveTripView({
         onBoardPassenger={lifecycle.handleBoardPassenger}
         onDropOffPassenger={lifecycle.handleDropOffPassenger}
         onCancelPassenger={lifecycle.handleCancelPassenger}
+        isBusy={lifecycle.isActionInFlight}
       />
 
       {/* Tarjeta Flotante de Solicitudes de Pasajeros Secundarios (Carpooling) */}

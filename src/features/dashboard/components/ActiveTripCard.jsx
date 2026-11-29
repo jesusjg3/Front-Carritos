@@ -24,6 +24,7 @@ export default function ActiveTripCard({
   onBoardPassenger,
   onDropOffPassenger,
   onCancelPassenger,
+  isBusy = false,
 }) {
   const theme = useTheme();
 
@@ -177,6 +178,7 @@ export default function ActiveTripCard({
                                 contentStyle={styles.passengerActionContent}
                                 labelStyle={styles.passengerActionLabel}
                                 onPress={() => onBoardPassenger(passenger.id)}
+                                disabled={isBusy}
                                 accessibilityLabel="Marcar pasajero como subido"
                               >
                                 Subió
@@ -189,6 +191,7 @@ export default function ActiveTripCard({
                                 contentStyle={styles.passengerActionContent}
                                 labelStyle={styles.passengerActionLabel}
                                 onPress={() => onCancelPassenger(passenger.id)}
+                                disabled={isBusy}
                                 accessibilityLabel="Marcar pasajero como no llegado"
                               >
                                 No llegó
@@ -254,7 +257,7 @@ export default function ActiveTripCard({
             >
               Contactar
             </Button>
-            {![TRIP_STATE_IDS.ARRIVED, TRIP_STATE_IDS.COMPLETED].includes(activeTrip.state_id) && (
+            {![TRIP_STATE_IDS.FINISHED, TRIP_STATE_IDS.CANCELLED, TRIP_STATE_IDS.EXPIRED].includes(activeTrip.state_id) && (
               <Button
                 mode="outlined"
                 textColor={theme.colors.error}
@@ -264,6 +267,7 @@ export default function ActiveTripCard({
                 ]}
                 contentStyle={styles.actionButtonContent}
                 onPress={() => onCancel(false)}
+                disabled={isBusy}
                 icon="close"
               >
                 Cancelar
@@ -272,7 +276,7 @@ export default function ActiveTripCard({
           </View>
         ) : (
           <View style={styles.buttonRow}>
-            {![TRIP_STATE_IDS.ARRIVED, TRIP_STATE_IDS.COMPLETED].includes(activeTrip.state_id) && (
+            {![TRIP_STATE_IDS.FINISHED, TRIP_STATE_IDS.CANCELLED, TRIP_STATE_IDS.EXPIRED].includes(activeTrip.state_id) && (
               <Button
                 mode="outlined"
                 textColor={theme.colors.error}
@@ -282,6 +286,7 @@ export default function ActiveTripCard({
                 ]}
                 contentStyle={styles.actionButtonContent}
                 onPress={() => onCancel(activeTrip.state_id !== TRIP_STATE_IDS.IN_PROGRESS)}
+                disabled={isBusy}
                 icon="close"
               >
                 {activeTrip.state_id === TRIP_STATE_IDS.IN_PROGRESS ? "Cancelar" : "No llegó"}
@@ -293,6 +298,7 @@ export default function ActiveTripCard({
                 style={[styles.actionButton, { backgroundColor: theme.colors.secondary }]}
                 contentStyle={styles.actionButtonContent}
                 onPress={onStartTrip}
+                disabled={isBusy}
                 icon="play-circle"
               >
                 Iniciar Ruta
@@ -309,7 +315,7 @@ export default function ActiveTripCard({
                 onPress={onFinishTrip}
                 icon="flag-checkered"
                 textColor={activeTrip.passengers?.some(passengerItem => passengerItem.status === 'accepted') ? theme.colors.onSurfaceVariant : theme.colors.onSuccess}
-                disabled={activeTrip.passengers?.some(passengerItem => passengerItem.status === 'accepted')}
+                disabled={isBusy || activeTrip.passengers?.some(passengerItem => passengerItem.status === 'accepted')}
               >
                 {activeTrip.passengers?.some(passengerItem => passengerItem.status === 'accepted') ? "Pasajeros pendientes" : "Finalizar Viaje Completo"}
               </Button>

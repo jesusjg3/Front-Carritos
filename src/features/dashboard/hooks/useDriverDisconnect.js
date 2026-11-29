@@ -1,75 +1,80 @@
 import { useState, useEffect, useCallback } from "react";
 import { Alert } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { API_ROUTES } from "../../../Config/Routes";
 import { createEcho } from "../../../core/services/echo";
+import {
+  authorizedJsonRequest,
+  getApiErrorMessage,
+} from "../../../core/services/authorizedFetch";
+import { HTTP_METHODS } from "../../../core/constants/http";
+import { STORAGE_KEYS } from "../../../core/constants/auth";
 import {
   DISCONNECT_SOCKET_EVENTS,
   DISCONNECT_TEXTS,
 } from "../constants/dashboardConstants";
 
+const PERSISTED_FLAG_TRUE = "true";
+
 /**
- * Hook personalizado para gestionar el ciclo de solicitud de desconexión del conductor,
- * incluyendo la sincronización en tiempo real vía WebSocket (Laravel Echo).
+ * Gestiona el ciclo de solicitud de desconexión del conductor y su estado
+ * en línea. La aprobación se persiste para que reiniciar la app no vuelva
+ * a poner al conductor en línea.
  */
-export function useDriverDisconnect({
-  user,
-  token,
-  isConductor,
-  showAlert,
-  setIsOnline,
-}) {
+export function useDriverDisconnect({ user, isAuthenticated, isConductor, showAlert }) {
+  const [isOnline, setIsOnline] = useState(false);
   const [disconnectModalVisible, setDisconnectModalVisible] = useState(false);
   const [isWaitingDisconnect, setIsWaitingDisconnect] = useState(false);
 
   useEffect(() => {
-    let echoInstance;
-
-    if (isConductor && token && user?.id) {
-      echoInstance = createEcho(token);
-      const driverChannel = echoInstance.private(`driver.${user.id}`);
-
-      driverChannel.listen(
-        DISCONNECT_SOCKET_EVENTS.APPROVED,
-        () => {
-          setIsWaitingDisconnect(false);
-          setIsOnline(false);
-          showAlert(
-            DISCONNECT_TEXTS.APPROVED_TITLE,
-            DISCONNECT_TEXTS.APPROVED_MESSAGE,
-            "success",
-          );
-        },
-      );
-
-      driverChannel.listen(
-        DISCONNECT_SOCKET_EVENTS.REJECTED,
-        () => {
-          setIsWaitingDisconnect(false);
-
-          // Alerta nativa de respaldo por si el contenedor de alerta personalizada está oculto
-          Alert.alert(
-            DISCONNECT_TEXTS.REJECTED_TITLE,
-            DISCONNECT_TEXTS.REJECTED_MESSAGE,
-          );
-
-          if (typeof showAlert === "function") {
-            showAlert(
-              DISCONNECT_TEXTS.REJECTED_TITLE,
-              DISCONNECT_TEXTS.REJECTED_MESSAGE,
-              "error",
-            );
-          }
-        },
-      );
+    if (!isConductor) {
+      setIsOnline(false);
+      return;
     }
+    AsyncStorage.getItem(STORAGE_KEYS.DISCONNECT_APPROVED)
+      .then((approvedFlag) => setIsOnline(approvedFlag !== PERSISTED_FLAG_TRUE))
+      .catch((storageError) => {
+        console.error("No se pudo leer el estado de desconexión guardado:", storageError);
+        setIsOnline(true);
+      });
+  }, [isConductor]);
+
+  useEffect(() => {
+    if (!isConductor || !isAuthenticated || !user?.id) return undefined;
+
+    const echoInstance = createEcho();
+    const driverChannel = echoInstance.private(`driver.${user.id}`);
+
+    driverChannel.listen(DISCONNECT_SOCKET_EVENTS.APPROVED, () => {
+      setIsWaitingDisconnect(false);
+      setIsOnline(false);
+      AsyncStorage.setItem(STORAGE_KEYS.DISCONNECT_APPROVED, PERSISTED_FLAG_TRUE).catch(
+        (storageError) =>
+          console.error("No se pudo guardar la desconexión aprobada:", storageError),
+      );
+      showAlert(
+        DISCONNECT_TEXTS.APPROVED_TITLE,
+        DISCONNECT_TEXTS.APPROVED_MESSAGE,
+        "success",
+      );
+    });
+
+    driverChannel.listen(DISCONNECT_SOCKET_EVENTS.REJECTED, () => {
+      setIsWaitingDisconnect(false);
+      // Alerta nativa de respaldo por si el contenedor de alerta personalizada está oculto
+      Alert.alert(DISCONNECT_TEXTS.REJECTED_TITLE, DISCONNECT_TEXTS.REJECTED_MESSAGE);
+      showAlert(
+        DISCONNECT_TEXTS.REJECTED_TITLE,
+        DISCONNECT_TEXTS.REJECTED_MESSAGE,
+        "error",
+      );
+    });
 
     return () => {
-      if (echoInstance) {
-        echoInstance.leave(`driver.${user.id}`);
-        echoInstance.disconnect();
-      }
+      echoInstance.leave(`driver.${user.id}`);
+      echoInstance.disconnect();
     };
-  }, [isConductor, token, user?.id, showAlert, setIsOnline]);
+  }, [isConductor, isAuthenticated, user?.id]);
 
   /**
    * Envía la solicitud de desconexión del conductor al backend y activa el estado de espera.
@@ -80,44 +85,37 @@ export function useDriverDisconnect({
       setIsWaitingDisconnect(true);
 
       try {
-        const response = await fetch(
-          `${API_ROUTES.BASE_URL}/driver/request-disconnect`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ reason: disconnectReason }),
-          },
-        );
-
-        const responsePayload = await response.json();
-        if (!response.ok) {
+        const { ok: isSuccessful, data: responsePayload } =
+          await authorizedJsonRequest(API_ROUTES.REQUEST_DISCONNECT, {
+            method: HTTP_METHODS.POST,
+            body: { reason: disconnectReason },
+          });
+        if (!isSuccessful) {
           setIsWaitingDisconnect(false);
           showAlert(
             "Error",
-            responsePayload.error || DISCONNECT_TEXTS.DEFAULT_ERROR,
+            getApiErrorMessage(responsePayload, DISCONNECT_TEXTS.DEFAULT_ERROR),
             "error",
           );
         }
       } catch (requestError) {
         setIsWaitingDisconnect(false);
-        console.error(
-          "Error de red al solicitar desconexión del conductor:",
-          requestError,
-        );
+        console.error("Error de red al solicitar desconexión del conductor:", requestError);
         showAlert("Error", DISCONNECT_TEXTS.CONNECTION_ERROR, "error");
       }
     },
-    [token, showAlert],
+    [showAlert],
   );
 
+  // The backend request stays pending; this only stops the local wait so the driver is not trapped on the waiting screen.
+  const handleCancelWaiting = useCallback(() => setIsWaitingDisconnect(false), []);
+
   return {
+    isOnline,
     disconnectModalVisible,
     setDisconnectModalVisible,
     isWaitingDisconnect,
-    setIsWaitingDisconnect,
     handleRequestDisconnect,
+    handleCancelWaiting,
   };
 }

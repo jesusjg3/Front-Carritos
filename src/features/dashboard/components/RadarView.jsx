@@ -4,7 +4,6 @@ import { useTheme } from "react-native-paper";
 import { SHADOWS } from '../../../core/constants/theme';
 import UniversalMap from "../../../shared/components/UniversalMap";
 import { mapaHtml } from "../../../Web/mapaCode";
-import { CARRITO_MARKER_BASE64 } from "../../../Web/carritoMarkerBase64";
 
 export default function RadarView({ ubicacion }) {
     const theme = useTheme();
@@ -84,95 +83,23 @@ export default function RadarView({ ubicacion }) {
     const radarBg = 'transparent';
     const ringColor = theme.colors.primary;
 
+    // The map only centers on the passenger: no vehicles are drawn here so the
+    // waiting view never suggests drivers that do not exist.
     const handleRadarMapLoad = () => {
-        if (radarWebViewRef.current && ubicacion) {
-            const escapedIconUrl = CARRITO_MARKER_BASE64.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        if (!radarWebViewRef.current || !ubicacion) return;
 
-            radarWebViewRef.current.injectJavaScript(`
-                if (window.__radarSimulationInterval) {
-                    clearInterval(window.__radarSimulationInterval);
-                    window.__radarSimulationInterval = null;
+        radarWebViewRef.current.injectJavaScript(`
+            if (typeof map !== 'undefined') {
+                map.setView([${ubicacion.latitude}, ${ubicacion.longitude}], 18);
+                map.setZoom(14, { animate: true, duration: 1.2 });
+            }
+            setTimeout(function() {
+                if (typeof placeUserMarker === 'function') {
+                    placeUserMarker(${ubicacion.latitude}, ${ubicacion.longitude}, null, false);
                 }
-
-                if (typeof setCarritoIcon === 'function') setCarritoIcon('${escapedIconUrl}');
-                
-                var simulatedDrivers = [];
-                var driverCount = 0;
-                var lastPulseTime = 0;
-                var pulseInterval = 2500;
-                
-                if (typeof map !== 'undefined') {
-                    map.setView([${ubicacion.latitude}, ${ubicacion.longitude}], 18);
-                }
-                
-                setTimeout(function() {
-                    if (typeof placeUserMarker === 'function') {
-                        placeUserMarker(${ubicacion.latitude}, ${ubicacion.longitude}, null, false);
-                    }
-                }, 50);
-                
-                // Animaciones CSS inyectadas
-                if (!document.getElementById('radar-map-styles')) {
-                    var style = document.createElement('style');
-                    style.id = 'radar-map-styles';
-                    style.textContent = \`
-                        .leaflet-marker-icon { transition: opacity 0.8s ease-in-out, transform 0.8s ease-in-out !important; }
-                        .leaflet-marker-icon.driver-appearing { animation: driverAppear 0.8s ease-out forwards; }
-                        .leaflet-marker-icon.driver-disappearing { animation: driverDisappear 0.8s ease-in forwards; }
-                        @keyframes driverAppear { from { opacity: 0; transform: scale(0.3); } to { opacity: 1; transform: scale(1); } }
-                        @keyframes driverDisappear { from { opacity: 1; transform: scale(1); } to { opacity: 0; transform: scale(0.3); } }
-                    \`;
-                    document.head.appendChild(style);
-                }
-                
-                function getRandomNearbyPosition(lat, lng) {
-                    var radius = 0.008;
-                    var angle = Math.random() * 2 * Math.PI;
-                    var distance = 0.003 + Math.random() * (radius - 0.003);
-                    return { lat: lat + distance * Math.cos(angle), lng: lng + distance * Math.sin(angle) };
-                }
-                
-                function updateSimulatedDrivers() {
-                    if (typeof map === 'undefined') return;
-                    var now = Date.now();
-                    if (now - lastPulseTime < pulseInterval) return;
-                    lastPulseTime = now;
-                    
-                    var action = Math.random();
-                    if (action > 0.5 && simulatedDrivers.length < 3) {
-                        var toAdd = Math.min(2, 3 - simulatedDrivers.length);
-                        for (var i = 0; i < toAdd; i++) {
-                            var pos = getRandomNearbyPosition(${ubicacion.latitude}, ${ubicacion.longitude});
-                            simulatedDrivers.push({ id: 'sim-' + driverCount++, lat: pos.lat, lng: pos.lng, name: 'Conductor', iconUrl: carritoIconUrl, appearing: true });
-                        }
-                    } else if (simulatedDrivers.length > 0 && action > 0.3) {
-                        var removeIdx = Math.floor(Math.random() * simulatedDrivers.length);
-                        simulatedDrivers[removeIdx].disappearing = true;
-                        setTimeout(function() {
-                            simulatedDrivers.splice(removeIdx, 1);
-                            if (typeof updateNearbyDrivers === 'function') updateNearbyDrivers(simulatedDrivers);
-                        }, 800);
-                    }
-                    if (typeof updateNearbyDrivers === 'function') updateNearbyDrivers(simulatedDrivers);
-                    
-                    setTimeout(function() {
-                        var markers = document.querySelectorAll('.leaflet-marker-icon');
-                        markers.forEach(function(marker, idx) {
-                            if (simulatedDrivers[idx]) {
-                                if (simulatedDrivers[idx].appearing) { marker.classList.add('driver-appearing'); delete simulatedDrivers[idx].appearing; } 
-                                else if (simulatedDrivers[idx].disappearing) marker.classList.add('driver-disappearing');
-                            }
-                        });
-                    }, 100);
-                }
-                
-                if (typeof map !== 'undefined') {
-                    map.setZoom(14, { animate: true, duration: 1.2 });
-                }
-                window.__radarSimulationInterval = setInterval(updateSimulatedDrivers, 2500);
-                setTimeout(function() { updateSimulatedDrivers(); }, 500);
-            `);
-        }
+            }, 50);
+            true;
+        `);
     };
 
     return (

@@ -1,63 +1,24 @@
-import React, { useCallback, useRef, useState } from "react";
+import React from "react";
 import { useFocusEffect } from '@react-navigation/native';
 import { View, FlatList, StyleSheet, Platform } from "react-native";
 import { Text, Card, useTheme, Avatar, Divider } from "react-native-paper";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { useAppContext } from "../../../shared/contexts/AppContext";
-import { API_ROUTES } from "../../../Config/Routes";
+import { usePaginatedApiList } from "../../../shared/hooks/usePaginatedApiList";
+import ListErrorState from "../../../shared/components/ListErrorState";
 import { SHADOWS, BORDER_RADIUS } from "../../../core/constants/theme";
 import { getUserInitials } from "../../../core/utils/stringUtils";
 import StarRating from "../../../shared/components/StarRating";
 import Spinner from "../../../shared/components/Spinner";
 
+const RATINGS_ENDPOINT = "/ratings";
+
 export default function CommentsScreen() {
-    const { token } = useAppContext();
     const theme = useTheme();
-    const [ratings, setRatings] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const [loadingMore, setLoadingMore] = useState(false);
-    const pageRef = useRef(1);
-    const hasMoreRef = useRef(true);
-    const loadingRef = useRef(false);
+    const { items: ratings, loading, loadingMore, errorMessage, reload, loadMore } =
+        usePaginatedApiList(RATINGS_ENDPOINT);
 
-    const fetchRatings = useCallback(async (pageNumber = 1, append = false) => {
-        if (loadingRef.current || (append && !hasMoreRef.current)) return;
-
-        loadingRef.current = true;
-        if (append) setLoadingMore(true);
-        else setLoading(true);
-        try {
-            const response = await fetch(API_ROUTES.BASE_URL + '/ratings?page=' + pageNumber + '&per_page=12', {
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'Accept': 'application/json'
-                }
-            });
-            const data = await response.json();
-            if (response.ok) {
-                const pageItems = Array.isArray(data) ? data : (data.data || []);
-                const lastPage = Array.isArray(data) ? pageNumber : Number(data.last_page || pageNumber);
-                setRatings((previousRatings) => append ? [...previousRatings, ...pageItems] : pageItems);
-                pageRef.current = pageNumber;
-                hasMoreRef.current = pageNumber < lastPage;
-            }
-        } catch (error) {
-            console.error("Error fetching ratings", error);
-        } finally {
-            loadingRef.current = false;
-            setLoading(false);
-            setLoadingMore(false);
-        }
-    }, [token]);
-
-    useFocusEffect(
-       useCallback(() => {
-            pageRef.current = 1;
-            hasMoreRef.current = true;
-            fetchRatings(1, false);
-       }, [fetchRatings])
-    );
+    useFocusEffect(reload);
 
     const renderItem = ({ item }) => {
         const reviewDate = new Date(item.created_at);
@@ -132,17 +93,19 @@ export default function CommentsScreen() {
                     maxToRenderPerBatch={4}
                     windowSize={5}
                     removeClippedSubviews={Platform.OS === 'android'}
-                    onEndReached={() => fetchRatings(pageRef.current + 1, true)}
+                    onEndReached={loadMore}
                     onEndReachedThreshold={0.4}
                     ListFooterComponent={loadingMore ? (
                         <Spinner style={styles.loadingMore} color={theme.colors.primary} />
                     ) : null}
-                    ListEmptyComponent={
+                    ListEmptyComponent={errorMessage ? (
+                        <ListErrorState message={errorMessage} onRetry={reload} />
+                    ) : (
                         <View style={styles.emptyContainer}>
                             <MaterialCommunityIcons name="comment-text-multiple-outline" size={48} color={theme.colors.onSurfaceVariant} />
                             <Text style={[styles.emptyText, { color: theme.colors.onSurfaceVariant }]}>No has recibido calificaciones aún.</Text>
                         </View>
-                    }
+                    )}
                 />
             )}
         </SafeAreaView>

@@ -15,7 +15,8 @@ import { Button, useTheme } from 'react-native-paper';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { BORDER_RADIUS, SHADOWS } from '../../../core/constants/theme';
 import { MODAL_ANIMATION_MS } from '../../../core/constants/timing';
-import { API_ROUTES } from '../../../Config/Routes';
+import { getApiErrorMessage } from '../../../core/services/authorizedFetch';
+import { submitComplaint } from '../services/complaintApiService';
 import { useAppContext } from '../../../shared/contexts/AppContext';
 import AppModal from '../../../shared/components/AppModal';
 import { renderButtonSpinner } from '../../../shared/components/ButtonSpinner';
@@ -34,7 +35,7 @@ export const ReportTripModal = ({ visible, onClose, tripId }) => {
   const [description, setDescription] = useState('');
   const [loading, setLoading] = useState(false);
   const resetTimerRef = useRef(null);
-  const { token, showAlert } = useAppContext();
+  const { showAlert } = useAppContext();
   const theme = useTheme();
   const { height } = useWindowDimensions();
   const dialogHeight = Math.min(height * 0.9, 560);
@@ -85,26 +86,17 @@ export const ReportTripModal = ({ visible, onClose, tripId }) => {
     try {
       setLoading(true);
       
-      const response = await fetch(`${API_ROUTES.BASE_URL}/complaints`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          trip_id: tripId,
-          subject: finalSubject,
-          description: description
-        })
+      const { ok: isSuccessful, data } = await submitComplaint({
+        tripId,
+        subject: finalSubject,
+        description,
       });
 
-      const data = await response.json();
-
-      if (response.ok) {
+      if (isSuccessful) {
         handleClose();
         showAlert('Reporte Enviado', 'Hemos recibido tu reporte. Lo revisaremos pronto.', 'success');
       } else {
-        showAlert('Error', data.message || 'No se pudo enviar el reporte.', 'error');
+        showAlert('Error', getApiErrorMessage(data, 'No se pudo enviar el reporte.'), 'error');
       }
     } catch (error) {
       console.error('Error enviando queja:', error);

@@ -2,13 +2,30 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { PaperDarkTheme, PaperLightTheme } from "../styles/PaperTheme";
 import { API_ROUTES } from "../../Config/Routes";
+import { authorizedFetch, getApiErrorMessage, parseJsonBody } from "../../core/services/authorizedFetch";
+import { getAuthToken, setAuthToken, setUnauthorizedHandler } from "../../core/services/authSession";
+import { saveStoredSession, clearStoredSession, loadStoredSession } from "../../core/services/sessionStorage";
+import { getJwtExpirationSeconds } from "../../core/utils/jwt";
+import { HTTP_METHODS, JSON_CONTENT_TYPE } from "../../core/constants/http";
+import { USER_ROLES } from "../../core/constants/roles";
+import { STORAGE_KEYS, TOKEN_REFRESH, SESSION_EXPIRED_TITLE, SESSION_EXPIRED_MESSAGE, SESSION_REVOKED_TITLE } from "../../core/constants/auth";
+import { useSessionRevocation } from "../hooks/useSessionRevocation";
 
 const AppContext = createContext();
 
 export function AppContextProvider({ children }) {
 
     const [user, setUser] = useState(null);
-    const [token, setToken] = useState(null);
+    const [token, setTokenState] = useState(null);
+    const showAlertRef = useRef(null);
+    const isRefreshingRef = useRef(false);
+
+    // The module holder is updated synchronously: child effects run before this
+    // provider's effects, so waiting for a render would hand them a stale token.
+    const setToken = useCallback((newToken) => {
+        setAuthToken(newToken);
+        setTokenState(newToken);
+    }, []);
     const [isDarkTheme, setIsDarkTheme] = useState(false);
     const [tabsLocked, setTabsLockedState] = useState(false);
     const tabLockCloseHandlerRef = useRef(null);
@@ -73,6 +90,7 @@ export function AppContextProvider({ children }) {
     const hideAlert = () => {
         setAlertConfig(prev => ({ ...prev, visible: false }));
     };
+    showAlertRef.current = showAlert;
 
     useEffect(() => {
         initializeSession();
@@ -80,21 +98,14 @@ export function AppContextProvider({ children }) {
 
     const initializeSession = async () => {
         try {
-            const savedTheme = await AsyncStorage.getItem('isDarkTheme');
+            const savedTheme = await AsyncStorage.getItem(STORAGE_KEYS.DARK_THEME);
             if (savedTheme !== null) setIsDarkTheme(savedTheme === 'true');
 
-            const savedToken = await AsyncStorage.getItem('authToken');
-            const savedUser = await AsyncStorage.getItem('userData');
-            if (savedToken && savedUser) {
-                const parsedUser = JSON.parse(savedUser);
-                setToken(savedToken);
-                setUser(parsedUser);
-                const refreshed = await refreshTokenIfNeeded(savedToken);
-                if (!refreshed) {
-                    await clearSession();
-                    setToken(null);
-                    setUser(null);
-                }
+            const storedSession = await loadStoredSession();
+            if (storedSession) {
+                setToken(storedSession.token);
+                setUser(storedSession.user);
+                await refreshTokenIfNeeded();
             }
         } catch (error) {
             console.error('Error al inicializar sesión:', error);
@@ -103,10 +114,9 @@ export function AppContextProvider({ children }) {
         }
     };
 
-    const saveSession = async (token, userData) => {
+    const saveSession = async (sessionToken, userData) => {
         try {
-            await AsyncStorage.setItem('authToken', token);
-            await AsyncStorage.setItem('userData', JSON.stringify(userData));
+            await saveStoredSession(sessionToken, userData);
         } catch (error) {
             console.error('Error guardando sesión:', error);
         }
@@ -114,78 +124,104 @@ export function AppContextProvider({ children }) {
 
     const clearSession = async () => {
         try {
-            await AsyncStorage.removeItem('authToken');
-            await AsyncStorage.removeItem('userData');
+            await clearStoredSession();
         } catch (error) {
             console.error('Error limpiando sesión:', error);
         }
     };
 
-    const refreshTokenIfNeeded = async (currentToken) => {
+    const startSession = async (data) => {
+        setToken(data.access_token);
+        const userData = { ...data.user, token: data.access_token };
+        setUser(userData);
+        await saveSession(data.access_token, userData);
+        return userData;
+    };
+
+    // A 401 from refresh invalidates the session through the global handler in
+    // authorizedFetch; any other failure keeps it so a flaky network does not log the user out.
+    const refreshTokenIfNeeded = async () => {
+        if (isRefreshingRef.current) return false;
+        isRefreshingRef.current = true;
         try {
-            const response = await fetch(API_ROUTES.AUTH.REFRESH, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json',
-                    'Authorization': `Bearer ${currentToken}`
-                }
-            });
-            if (response.ok) {
-                const data = await response.json();
-                setToken(data.access_token);
-                // Usar el objeto user devuelto por el backend, que incluye id, name, role, etc.
-                const userData = {
-                    ...data.user,
-                    token: data.access_token,
-                };
-                setUser(userData);
-                await saveSession(data.access_token, userData);
-                return true;
+            const response = await authorizedFetch(API_ROUTES.AUTH.REFRESH, { method: HTTP_METHODS.POST });
+            if (!response.ok) {
+                console.error('No se pudo renovar el token, HTTP', response.status);
+                return false;
             }
-            return false;
+            await startSession(await parseJsonBody(response));
+            return true;
         } catch (error) {
             console.error('Error refrescando token:', error);
             return false;
+        } finally {
+            isRefreshingRef.current = false;
         }
     };
+
+    const handleUnauthorized = useCallback(async (revocationMessage) => {
+        // Parallel requests can all fail with 401; only the first one tears down the session.
+        if (!getAuthToken()) return;
+        setToken(null);
+        setUser(null);
+        await clearSession();
+        if (revocationMessage) {
+            showAlertRef.current?.(SESSION_REVOKED_TITLE, revocationMessage, "warning");
+            return;
+        }
+        showAlertRef.current?.(SESSION_EXPIRED_TITLE, SESSION_EXPIRED_MESSAGE, "warning");
+    }, [setToken]);
+
+    useSessionRevocation(user?.id, Boolean(token), handleUnauthorized);
+
+    useEffect(() => {
+        setUnauthorizedHandler(handleUnauthorized);
+        return () => setUnauthorizedHandler(null);
+    }, [handleUnauthorized]);
+
+    const isAuthenticated = Boolean(token);
+    useEffect(() => {
+        if (!isAuthenticated) return undefined;
+
+        const refreshInterval = setInterval(() => {
+            const expirationSeconds = getJwtExpirationSeconds(getAuthToken());
+            const secondsRemaining = expirationSeconds - Date.now() / 1000;
+            if (secondsRemaining < TOKEN_REFRESH.REFRESH_THRESHOLD_SECONDS) {
+                refreshTokenIfNeeded();
+            }
+        }, TOKEN_REFRESH.CHECK_INTERVAL_MS);
+
+        return () => clearInterval(refreshInterval);
+    }, [isAuthenticated]);
 
     const toggleTheme = () => {
         setIsDarkTheme((current) => {
             const next = !current;
-            AsyncStorage.setItem('isDarkTheme', String(next)).catch((error) => {
+            AsyncStorage.setItem(STORAGE_KEYS.DARK_THEME, String(next)).catch((error) => {
                 console.warn('No se pudo guardar la preferencia de tema:', error);
             });
             return next;
         });
     };
 
+    const postCredentials = async (url, payload, fallbackError) => {
+        const response = await fetch(url, {
+            method: HTTP_METHODS.POST,
+            headers: { 'Content-Type': JSON_CONTENT_TYPE, 'Accept': JSON_CONTENT_TYPE },
+            body: JSON.stringify(payload),
+        });
+        const data = await parseJsonBody(response);
+        if (!response.ok) throw new Error(getApiErrorMessage(data, fallbackError));
+        return data;
+    };
+
     const login = async (email, password) => {
         try {
-            const response = await fetch(API_ROUTES.AUTH.LOGIN, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json',
-                },
-                body: JSON.stringify({ email, password })
-            });
-            const data = await response.json();
-            if (!response.ok) {
-                throw new Error(data.error || 'Error de autenticación');
-            }
-
-            if (data.user?.role === 'admin') {
+            const data = await postCredentials(API_ROUTES.AUTH.LOGIN, { email, password }, 'Error de autenticación');
+            if (data.user?.role === USER_ROLES.ADMIN) {
                 throw new Error('Los administradores deben iniciar sesión en el panel web.');
             }
-
-            setToken(data.access_token);
-            const userData = {
-                ...data.user,
-                token: data.access_token,
-            };
-            setUser(userData);
-            await saveSession(data.access_token, userData);
+            const userData = await startSession(data);
             return { success: true, user: userData };
         } catch (error) {
             setUser(null);
@@ -196,30 +232,12 @@ export function AppContextProvider({ children }) {
 
     const register = async (name, email, password) => {
         try {
-            const response = await fetch(API_ROUTES.AUTH.REGISTER, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json',
-                },
-                body: JSON.stringify({
-                    name,
-                    email,
-                    password,
-                    password_confirmation: password
-                })
-            });
-            const data = await response.json();
-            if (!response.ok) {
-                throw new Error(data.error || 'Error en el registro');
-            }
-            setToken(data.access_token);
-            const userData = {
-                ...data.user,
-                token: data.access_token,
-            };
-            setUser(userData);
-            await saveSession(data.access_token, userData);
+            const data = await postCredentials(
+                API_ROUTES.AUTH.REGISTER,
+                { name, email, password, password_confirmation: password },
+                'Error en el registro',
+            );
+            const userData = await startSession(data);
             return { success: true, user: userData };
         } catch (error) {
             return { success: false, error: error.message };

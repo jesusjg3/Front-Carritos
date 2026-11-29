@@ -130,12 +130,23 @@ cp .env.example .env
 | **`EXPO_PUBLIC_REVERB_PORT`** | `8080` | Puerto en el que escucha el servidor Reverb. |
 | **`EXPO_PUBLIC_CAMPUS_CENTER_LAT`** | `-0.9525` | Latitud central para encuadre inicial del mapa. |
 | **`EXPO_PUBLIC_CAMPUS_CENTER_LNG`** | `-80.7450` | Longitud central para encuadre inicial del mapa. |
-| **`EXPO_PUBLIC_CAMPUS_RADIUS_KM`** | `1.5` | Radio del campus para la representación perimetral. |
+| **`EXPO_PUBLIC_CAMPUS_RADIUS_KM`** | `1.5` | Radio de la geocerca: fuera de él la app no deja pedir un viaje ("Estás fuera de la zona de servicio permitida"). Si falta alguna variable `CAMPUS_*`, la geocerca queda desactivada. |
+| **`EXPO_PUBLIC_REVERB_SCHEME`** | `http` | Usa `https` si el servidor Reverb tiene TLS. |
 | **`EXPO_PUBLIC_RADAR_RADIUS_KM`** | `250` | Radio máximo del radar de detección en kilómetros. |
 | **`EXPO_PUBLIC_OSRM_URL`** | `http://router.project-osrm.org/route/v1` | URL del servicio OSRM para trazar polilíneas de ruta. |
 
+Obligatorias: `EXPO_PUBLIC_API_URL`, `EXPO_PUBLIC_REVERB_APP_KEY` y `EXPO_PUBLIC_REVERB_PORT`. Si falta alguna, la app falla al arrancar con un mensaje que indica cuál.
+
 > [!IMPORTANT]
 > **Conexión en Dispositivos Físicos:** Un smartphone físico conectado mediante Expo Go **no puede** resolver `localhost` ni `127.0.0.1`. Reemplaza siempre con la dirección IP local de tu computadora en la red WiFi (ej. `http://192.168.1.50:8000/api`).
+
+### Compilar el APK (EAS Build)
+
+El `.env` está en `.gitignore`, por lo que **la compilación en la nube de EAS no lo lee**. Los valores `EXPO_PUBLIC_*` se toman del bloque `env` del perfil de `eas.json` (o de `eas env:set`) y **quedan incrustados en el APK**: cambiarlos después no afecta a un APK ya compilado, y nunca deben contener secretos.
+
+- `preview` (genera el APK de pruebas): revisa el bloque `env` de `eas.json`, en especial `EXPO_PUBLIC_API_URL` y `EXPO_PUBLIC_CAMPUS_RADIUS_KM`.
+- `production`: su bloque `env` está vacío. Antes de compilarlo, define como mínimo las tres variables obligatorias con la URL real de la API.
+- La geocerca también existe en el backend (`CAMPUS_GEOFENCE_ENABLED` y `CAMPUS_RADIUS_KM` en el `.env` del servidor): para producción debe estar en `true` con el mismo radio.
 
 ---
 

@@ -2,6 +2,7 @@
  * Utilidades para normalización de datos del usuario y rol
  */
 import { Platform } from 'react-native';
+import { USER_ROLES } from '../constants/roles';
 
 /**
  * Normaliza la información del rol de un usuario
@@ -66,7 +67,7 @@ export const getUserRole = (user) => {
  * @returns {boolean} true si el usuario es conductor
  */
 export const isUserDriver = (user) => {
-  return getUserRole(user) === 'conductor';
+  return getUserRole(user) === USER_ROLES.CONDUCTOR;
 };
 
 /**
@@ -75,5 +76,5 @@ export const isUserDriver = (user) => {
  * @returns {boolean} true si el usuario es pasajero
  */
 export const isUserPassenger = (user) => {
-  return getUserRole(user) === 'pasajero';
+  return getUserRole(user) === USER_ROLES.PASAJERO;
 };

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { API_ROUTES } from '../../Config/Routes';
 import { authorizedFetch } from '../../core/services/authorizedFetch';
 import { isUserDriver } from '../../core/utils/normalization';
-import { HTTP_METHODS } from '../../core/constants/http';
+import { HTTP_METHODS, HTTP_STATUS } from '../../core/constants/http';
 
 const LOCATION_SYNC_INTERVAL_MS = 10 * 1000;
 
@@ -26,7 +26,7 @@ export const useDriverLocation = (user, token, isOnline, currentLocation) => {
             body: JSON.stringify(body),
         });
         if (!response.ok) {
-            throw new Error(`HTTP ${response.status} en ${endpointUrl}`);
+            throw Object.assign(new Error(`HTTP ${response.status} en ${endpointUrl}`), { status: response.status });
         }
     }, []);
 
@@ -35,6 +35,12 @@ export const useDriverLocation = (user, token, isOnline, currentLocation) => {
         try {
             await postDriverEndpoint(API_ROUTES.SET_DRIVER_OFFLINE, {});
         } catch (error) {
+            // After a revoked session (account deactivated) the server refuses the call, but it already took the
+            // driver off the map when it revoked: that is expected, not an error worth the red overlay.
+            if (error.status === HTTP_STATUS.FORBIDDEN) {
+                console.warn('El servidor rechazó marcar offline (la cuenta ya fue desactivada):', error.message);
+                return;
+            }
             console.error('Error setting driver offline:', error);
         }
     }, [postDriverEndpoint]);

@@ -15,6 +15,7 @@ export function useTripBooking({
   destinos,
   requestTrip,
   showAlert,
+  reloadDestinations,
 }) {
   const [modalVisible, setModalVisible] = useState(false);
   const [destinoSeleccionado, setDestinoSeleccionado] = useState(null);
@@ -62,15 +63,20 @@ export function useTripBooking({
       // Ocultar modal primero para que las alertas globales sean visibles
       setModalVisible(false);
 
-      await requestTrip(
+      const wasRequested = await requestTrip(
         ubicacion,
         destinoSeleccionado,
         routeDistanceKilometers,
         passengersCount,
         originAddressName,
       );
+
+      // A rejected saved destination may have been disabled by the admin after the list was loaded.
+      if (wasRequested === false && Number.isInteger(destinoSeleccionado.id)) {
+        reloadDestinations?.();
+      }
     },
-    [ubicacion, destinoSeleccionado, destinos, requestTrip, showAlert],
+    [ubicacion, destinoSeleccionado, destinos, requestTrip, showAlert, reloadDestinations],
   );
 
   return {

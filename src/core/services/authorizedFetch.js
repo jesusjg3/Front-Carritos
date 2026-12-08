@@ -102,11 +102,11 @@ export async function authorizedJsonRequest(
 export function getApiErrorMessage(payload, fallbackMessage = UNKNOWN_ERROR_MESSAGE) {
   if (!payload) return fallbackMessage;
   if (typeof payload.error === "string") return payload.error;
+  // Laravel's "message" only carries the first validation error plus "(and N more errors)".
+  const validationMessages = payload.errors
+    ? [...new Set(Object.values(payload.errors).flat().filter((message) => typeof message === "string"))]
+    : [];
+  if (validationMessages.length > 0) return validationMessages.join("\n");
   if (typeof payload.message === "string") return payload.message;
-  const firstValidationError = payload.errors
-    ? Object.values(payload.errors).flat()[0]
-    : null;
-  return typeof firstValidationError === "string"
-    ? firstValidationError
-    : fallbackMessage;
+  return fallbackMessage;
 }

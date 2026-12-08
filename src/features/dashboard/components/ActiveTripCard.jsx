@@ -12,6 +12,7 @@ import { SHADOWS, BORDER_RADIUS } from "../../../core/constants/theme";
 import { getUserInitials } from "../../../core/utils/stringUtils";
 import { TRIP_STATE_IDS } from "../constants/dashboardConstants";
 import Spinner from "../../../shared/components/Spinner";
+import { useStaleLocationLabel } from "../../../shared/hooks/useStaleLocationLabel";
 
 export default function ActiveTripCard({
   activeTrip,
@@ -27,6 +28,7 @@ export default function ActiveTripCard({
   isBusy = false,
 }) {
   const theme = useTheme();
+  const staleLocationLabel = useStaleLocationLabel(activeTrip?.driver?.location?.last_update);
 
   // Find the specific passenger record if viewing as a passenger
   const myPassengerRecord = isPasajero && user ?
@@ -107,6 +109,9 @@ export default function ActiveTripCard({
                 {activeTrip.driver?.name || "Conductor"}
               </Text>
               <Text style={[styles.userSubtext, { color: theme.colors.onSurfaceVariant }]}>Vehículo Asignado</Text>
+              {staleLocationLabel && (
+                <Text style={[styles.userSubtext, { color: theme.colors.warning }]}>{staleLocationLabel}</Text>
+              )}
 
               <View style={styles.metadataContainer}>
                   <View style={[styles.ratingBadge, { backgroundColor: theme.colors.warning + '22' }]}>

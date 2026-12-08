@@ -73,7 +73,12 @@ export const normalizeTripData = (tripRecord, extraDriverData = {}) => {
         ...(driver.location || {}),
         latitude: normalizedLatitude,
         longitude: normalizedLongitude,
-        last_update: extraDriverData.timestamp || new Date().toISOString(),
+        // REST and trip events carry the cached position time; "now" is only a last resort.
+        last_update:
+          extraDriverData.timestamp ||
+          driver.location?.updated_at ||
+          driver.last_update ||
+          new Date().toISOString(),
       },
       latitude: normalizedLatitude,
       longitude: normalizedLongitude,
@@ -129,4 +134,6 @@ export const buildTripCreationPayload = ({
     UNKNOWN_TRIP_DESTINATION_LABEL,
   distance,
   passengers_count: passengersCount,
+  // Map double-tap destinations carry a "custom-..." id; only saved destinations are checked as active by the server.
+  destination_id: Number.isInteger(destination.id) ? destination.id : undefined,
 });

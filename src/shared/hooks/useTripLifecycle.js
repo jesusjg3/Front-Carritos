@@ -34,6 +34,7 @@ import {
   resolveOriginAddress,
   buildTripCreationPayload,
 } from "./tripLifecycleHelpers";
+import { useConnectivityRecovery } from "./useConnectivityRecovery";
 
 export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
   const { showAlert } = useAppContext();
@@ -47,6 +48,8 @@ export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
   const [isActionInFlight, setIsActionInFlight] = useState(false);
   const activeTripIdRef = useRef(null);
   const actionInFlightRef = useRef(false);
+  // Bumped on every local trip change; a server read started before a bump is stale and is discarded.
+  const tripStateVersionRef = useRef(0);
   const rejectPassengerRef = useRef(null);
 
   useEffect(() => {
@@ -80,6 +83,7 @@ export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
   const runExclusive = async (tripAction) => {
     if (actionInFlightRef.current) return false;
     actionInFlightRef.current = true;
+    tripStateVersionRef.current += 1;
     setIsActionInFlight(true);
     try {
       return await tripAction();
@@ -97,31 +101,52 @@ export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
     showAlert("Error de Conexión", CONNECTION_ERROR_MESSAGE, "error");
   };
 
-  // Recuperar viaje activo al cargar (State Recovery)
-  useEffect(() => {
-    const fetchCurrentTrip = async () => {
-      if (!user || !isAuthenticated) return;
-      try {
-        const { ok: isSuccessful, data: currentTripData } =
-          await fetchCurrentActiveTrip();
+  /**
+   * Reads the trip stored on the server. On load it restores the screen; on reconnect or foreground the
+   * passenger may have missed the accept/start/expiry events, so a missing trip also clears the search.
+   */
+  const recoverCurrentTrip = async (shouldClearWhenNone) => {
+    // A request in flight would be wiped by a "no trip yet" answer and lose its retry data.
+    if (!user || !isAuthenticated || actionInFlightRef.current) return;
+    const versionBeforeRead = tripStateVersionRef.current;
+    try {
+      const { ok: isSuccessful, data: currentTripData } = await fetchCurrentActiveTrip();
+      // An action or socket event changed the trip while this read was in flight; its state is newer.
+      if (!isSuccessful || versionBeforeRead !== tripStateVersionRef.current) return;
 
-        if (isSuccessful && currentTripData?.trip) {
-          setActiveTrip(currentTripData.trip);
-          // Si el pasajero recupera su viaje y está en REQUESTED, mostramos "Buscando"
-          if (
-            currentTripData.trip.state_id === TRIP_STATE_IDS.REQUESTED &&
-            isPasajero
-          ) {
-            setIsSearching(true);
-          }
-        }
-      } catch (recoveryError) {
-        console.error("Error recovering current trip:", recoveryError);
+      const recoveredTrip = currentTripData?.trip;
+      if (!recoveredTrip) {
+        if (shouldClearWhenNone) resetTripState();
+        return;
       }
-    };
+      setActiveTrip(normalizeTripData(recoveredTrip));
+      setIsSearching(isPasajero && recoveredTrip.state_id === TRIP_STATE_IDS.REQUESTED);
+    } catch (recoveryError) {
+      console.error("Error recovering current trip:", recoveryError);
+    }
+  };
 
-    fetchCurrentTrip();
+  useEffect(() => {
+    tripStateVersionRef.current += 1;
+  }, [activeTrip, isSearching]);
+
+  useEffect(() => {
+    recoverCurrentTrip(false);
   }, [user?.id, isAuthenticated, isPasajero]);
+
+  /**
+   * Offers received before a disconnection may already be taken by another driver, so a driver drops them
+   * instead of showing an assigned trip as available; the passenger may have missed accept/start/expiry.
+   */
+  const recoverAfterReconnection = () => {
+    if (!isPasajero) {
+      clearRequestTimers();
+      setRequestQueue([]);
+    }
+    recoverCurrentTrip(true);
+  };
+
+  useConnectivityRecovery(recoverAfterReconnection, Boolean(user?.id && isAuthenticated));
 
   const handleNewTripRequest = (eventPayload) => {
     const requestId = eventPayload.id;
@@ -148,14 +173,11 @@ export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
       )
       .listen(".TripCancelled", (eventPayload) => {
         setRequestQueue((previousQueue) => withoutRequest(previousQueue, eventPayload.id));
-        setActiveTrip((previousActiveTrip) => {
-          if (previousActiveTrip && previousActiveTrip.id === eventPayload.id) {
-            showAlert("Viaje Cancelado", "El viaje ha sido cancelado.", "warning");
-            setIsSearching(false);
-            return null;
-          }
-          return previousActiveTrip;
-        });
+        // Side effects stay out of state updaters: React forbids updating another component from inside one.
+        if (activeTripIdRef.current !== eventPayload.id) return;
+        setActiveTrip(null);
+        setIsSearching(false);
+        showAlert("Viaje Cancelado", "El viaje ha sido cancelado.", "warning");
       });
   };
 
@@ -179,6 +201,9 @@ export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
     setActiveTrip(() => normalizeTripData(eventPayload.trip));
     if (statusMessage === "TripAccepted") {
       showAlert("¡Conductor en camino!", "¡Tu conductor va en camino!", "success");
+    }
+    if (statusMessage === "TripStarted") {
+      showAlert("Viaje Iniciado", "¡Tu viaje está en curso!", "info");
     }
   };
 
@@ -444,9 +469,9 @@ export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
         const { ok: isSuccessful, data: responsePayload } =
           await startTripRoute(activeTrip.id);
 
+        // The driver already sees the card switch to "En camino al destino"; the notice is for the passenger.
         if (isSuccessful) {
           setActiveTrip(responsePayload);
-          showAlert("Viaje Iniciado", "¡Viaje iniciado!", "info");
         } else {
           reportActionFailure("Error", responsePayload, "Error al iniciar");
         }

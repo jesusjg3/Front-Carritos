@@ -38,7 +38,7 @@ export default function InicioScreen() {
   useDriverLocation(user, token, isOnline, ubicacion);
   const { nearbyDrivers, error: nearbyDriversError } = useNearbyDrivers(user, token, ubicacion, isPasajero && !lifecycle.isSearching && !lifecycle.activeTrip);
 
-  const bookingState = useTripBooking({ ubicacion, destinos: destinationState.destinos, requestTrip: lifecycle.requestTrip, showAlert });
+  const bookingState = useTripBooking({ ubicacion, destinos: destinationState.destinos, requestTrip: lifecycle.requestTrip, showAlert, reloadDestinations: destinationState.cargarDestinos });
   const cancellationState = useTripCancellation({ isConductor, lifecycle, showAlert });
 
   const mapBrain = useUnifiedMapBrain({

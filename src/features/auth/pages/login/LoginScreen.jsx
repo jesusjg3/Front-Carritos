@@ -4,9 +4,13 @@ import { FontAwesome } from "@expo/vector-icons";
 import { useAppContext } from "../../../../shared/contexts/AppContext";
 import { useState } from "react";
 import { ROUTES } from "../../../../core/constants/routes";
+import { renderButtonSpinner } from "../../../../shared/components/ButtonSpinner";
+
+const MAINTENANCE_ALERT_TITLE = "Vehículo en mantenimiento";
+const MAINTENANCE_FALLBACK_MESSAGE = "Tu vehículo asignado está en mantenimiento. Podrás ingresar para realizar labores alternas.";
 
 export default function LoginScreen({ navigation }) {
-    const { login } = useAppContext();
+    const { login, showAlert } = useAppContext();
     const theme = useTheme();
     const [email, setEmail] = useState("");
     const [password, setPassword] = useState("");
@@ -28,7 +32,8 @@ export default function LoginScreen({ navigation }) {
             return;
         }
         if (result.user && result.user.vehicle_maintenance) {
-            alert(result.user.message || "Tu vehículo asignado está en mantenimiento.");
+            // The app's own dialog, not window.alert: on web the latter is the browser's native box.
+            showAlert(MAINTENANCE_ALERT_TITLE, result.user.message || MAINTENANCE_FALLBACK_MESSAGE, "warning");
         }
     };
 
@@ -74,7 +79,7 @@ export default function LoginScreen({ navigation }) {
                         />
                         <Button
                             mode="contained"
-                            loading={loading}
+                            icon={loading ? renderButtonSpinner : undefined}
                             onPress={handleLogin}
                             style={styles.button}
                         >

@@ -1,82 +1,24 @@
-import React, { useCallback, useRef, useState } from "react";
+import React from "react";
 import { useFocusEffect } from '@react-navigation/native';
 import { View, FlatList, StyleSheet, Platform } from "react-native";
-import { Text, Card, useTheme, ActivityIndicator, Avatar, Divider } from "react-native-paper";
+import { Text, Card, useTheme, Avatar, Divider } from "react-native-paper";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { useAppContext } from "../../../shared/contexts/AppContext";
-import { API_ROUTES } from "../../../Config/Routes";
+import { usePaginatedApiList } from "../../../shared/hooks/usePaginatedApiList";
+import ListErrorState from "../../../shared/components/ListErrorState";
 import { SHADOWS, BORDER_RADIUS } from "../../../core/constants/theme";
+import { getUserInitials } from "../../../core/utils/stringUtils";
+import StarRating from "../../../shared/components/StarRating";
+import Spinner from "../../../shared/components/Spinner";
+
+const RATINGS_ENDPOINT = "/ratings";
 
 export default function CommentsScreen() {
-    const { token } = useAppContext();
     const theme = useTheme();
-    const [ratings, setRatings] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const [loadingMore, setLoadingMore] = useState(false);
-    const pageRef = useRef(1);
-    const hasMoreRef = useRef(true);
-    const loadingRef = useRef(false);
+    const { items: ratings, loading, loadingMore, errorMessage, reload, loadMore } =
+        usePaginatedApiList(RATINGS_ENDPOINT);
 
-    const fetchRatings = useCallback(async (pageNumber = 1, append = false) => {
-        if (loadingRef.current || (append && !hasMoreRef.current)) return;
-
-        loadingRef.current = true;
-        if (append) setLoadingMore(true);
-        else setLoading(true);
-        try {
-            const response = await fetch(API_ROUTES.BASE_URL + '/ratings?page=' + pageNumber + '&per_page=12', {
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'Accept': 'application/json'
-                }
-            });
-            const data = await response.json();
-            if (response.ok) {
-                const pageItems = Array.isArray(data) ? data : (data.data || []);
-                const lastPage = Array.isArray(data) ? pageNumber : Number(data.last_page || pageNumber);
-                setRatings((previousRatings) => append ? [...previousRatings, ...pageItems] : pageItems);
-                pageRef.current = pageNumber;
-                hasMoreRef.current = pageNumber < lastPage;
-            }
-        } catch (error) {
-            console.error("Error fetching ratings", error);
-        } finally {
-            loadingRef.current = false;
-            setLoading(false);
-            setLoadingMore(false);
-        }
-    }, [token]);
-
-    useFocusEffect(
-       useCallback(() => {
-            pageRef.current = 1;
-            hasMoreRef.current = true;
-            fetchRatings(1, false);
-       }, [fetchRatings])
-    );
-
-    const getInitials = (name) => {
-        if (!name) return "U";
-        return name.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase();
-    };
-
-    const renderStars = (score) => {
-        const ratingVal = Math.round(Number(score || 5));
-        const stars = [];
-        for (let i = 1; i <= 5; i++) {
-            stars.push(
-                <MaterialCommunityIcons 
-                    key={i}
-                    name={i <= ratingVal ? "star" : "star-outline"} 
-                    size={16} 
-                    color={i <= ratingVal ? "#FFD700" : theme.colors.outline}
-                    style={{ marginRight: 2 }}
-                />
-            );
-        }
-        return <View style={styles.starsContainer}>{stars}</View>;
-    };
+    useFocusEffect(reload);
 
     const renderItem = ({ item }) => {
         const reviewDate = new Date(item.created_at);
@@ -89,7 +31,7 @@ export default function CommentsScreen() {
                     <View style={styles.cardHeader}>
                         <Avatar.Text 
                             size={40} 
-                            label={getInitials(item.emitter?.name)} 
+                            label={getUserInitials(item.emitter?.name, "U")} 
                             style={[styles.avatar, { backgroundColor: theme.colors.primary + '15' }]} 
                             labelStyle={[styles.avatarText, { color: theme.colors.primary }]}
                         />
@@ -98,8 +40,15 @@ export default function CommentsScreen() {
                             <Text style={[styles.reviewDate, { color: theme.colors.onSurfaceVariant }]}>{dateStr}</Text>
                         </View>
                         <View style={styles.ratingSection}>
-                            {renderStars(item.rating)}
-                        <Text style={[styles.ratingNumber, { color: theme.colors.tertiary || theme.colors.primary }]}>{item.rating}.0</Text>
+                            <StarRating
+                                rating={item.rating}
+                                size={16}
+                                activeColor="#FFD700"
+                                inactiveColor={theme.colors.outline}
+                                starStyle={{ marginRight: 2 }}
+                                containerStyle={styles.starsContainer}
+                            />
+                            <Text style={[styles.ratingNumber, { color: theme.colors.tertiary || theme.colors.primary }]}>{item.rating}.0</Text>
                         </View>
                     </View>
 
@@ -130,7 +79,7 @@ export default function CommentsScreen() {
 
             {loading ? (
                 <View style={styles.loadingContainer}>
-                    <ActivityIndicator animating={true} size="large" color={theme.colors.primary} />
+                    <Spinner size="large" color={theme.colors.primary} />
                     <Text style={{ marginTop: 12, color: theme.colors.onSurfaceVariant }}>Cargando opiniones...</Text>
                 </View>
             ) : (
@@ -144,17 +93,19 @@ export default function CommentsScreen() {
                     maxToRenderPerBatch={4}
                     windowSize={5}
                     removeClippedSubviews={Platform.OS === 'android'}
-                    onEndReached={() => fetchRatings(pageRef.current + 1, true)}
+                    onEndReached={loadMore}
                     onEndReachedThreshold={0.4}
                     ListFooterComponent={loadingMore ? (
-                        <ActivityIndicator style={styles.loadingMore} color={theme.colors.primary} />
+                        <Spinner style={styles.loadingMore} color={theme.colors.primary} />
                     ) : null}
-                    ListEmptyComponent={
+                    ListEmptyComponent={errorMessage ? (
+                        <ListErrorState message={errorMessage} onRetry={reload} />
+                    ) : (
                         <View style={styles.emptyContainer}>
                             <MaterialCommunityIcons name="comment-text-multiple-outline" size={48} color={theme.colors.onSurfaceVariant} />
                             <Text style={[styles.emptyText, { color: theme.colors.onSurfaceVariant }]}>No has recibido calificaciones aún.</Text>
                         </View>
-                    }
+                    )}
                 />
             )}
         </SafeAreaView>

@@ -4,8 +4,9 @@ import { Text, useTheme } from 'react-native-paper';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { SHADOWS, BORDER_RADIUS } from '../../../core/constants/theme';
+import { getUserInitials } from '../../../core/utils/stringUtils';
 
-export default function RideRequestCard({ request, onAccept, onReject }) {
+export default function RideRequestCard({ request, onAccept, onReject, isBusy = false }) {
     const theme = useTheme();
     const [secondsLeft, setSecondsLeft] = useState(0);
 
@@ -18,12 +19,6 @@ export default function RideRequestCard({ request, onAccept, onReject }) {
     }, [request?.expiresAt]);
 
     if (!request) return null;
-
-    // Helper for passenger initials
-    const getInitials = (name) => {
-        if (!name) return "PA";
-        return name.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase();
-    };
 
     return (
         <View style={styles.container}>
@@ -39,7 +34,7 @@ export default function RideRequestCard({ request, onAccept, onReject }) {
                         <View style={styles.avatarOuterGlow}>
                             <View style={styles.avatarInner}>
                                 <Text style={[styles.avatarText, { color: theme.colors.primary }]}>
-                                    {getInitials(request.passenger?.name || request.passenger_name)}
+                                    {getUserInitials(request.passenger?.name || request.passenger_name, "PA")}
                                 </Text>
                             </View>
                         </View>
@@ -124,6 +119,7 @@ export default function RideRequestCard({ request, onAccept, onReject }) {
                     <TouchableOpacity
                         style={[styles.actionButton, styles.acceptPill, { backgroundColor: theme.colors.success }]}
                         onPress={onAccept}
+                        disabled={isBusy}
                         activeOpacity={0.85}
                     >
                         <LinearGradient

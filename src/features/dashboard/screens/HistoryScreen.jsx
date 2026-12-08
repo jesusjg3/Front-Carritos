@@ -1,26 +1,28 @@
 import { useFocusEffect } from '@react-navigation/native';
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { View, FlatList, StyleSheet, TouchableOpacity, Platform } from "react-native";
-import { Text, Card, useTheme, ActivityIndicator, Divider } from "react-native-paper";
+import { Text, Card, useTheme, Divider } from "react-native-paper";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useAppContext } from "../../../shared/contexts/AppContext";
-import { API_ROUTES } from "../../../Config/Routes";
+import { isUserDriver } from "../../../core/utils/normalization";
+import { usePaginatedApiList } from "../../../shared/hooks/usePaginatedApiList";
+import { TRIP_STATUS, TRIP_EXPIRED_LABEL } from "../constants/dashboardConstants";
+import ListErrorState from "../../../shared/components/ListErrorState";
 import { SHADOWS, COLORS, BORDER_RADIUS } from "../../../core/constants/theme";
 import { ReportTripModal } from '../components/ReportTripModal';
+import Spinner from "../../../shared/components/Spinner";
+
+const HISTORY_ENDPOINT = "/trips/history";
 
 export default function HistoryScreen() {
-    const { user, token, setTabsLocked, setTabsLockCloseHandler } = useAppContext();
+    const { user, setTabsLocked, setTabsLockCloseHandler } = useAppContext();
     const theme = useTheme();
-    const isConductor = user?.role?.toLowerCase() === 'conductor' || user?.rol?.toLowerCase() === 'conductor';
-    const [trips, setTrips] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const [loadingMore, setLoadingMore] = useState(false);
+    const isConductor = isUserDriver(user);
+    const { items: trips, loading, loadingMore, errorMessage, reload, loadMore } =
+        usePaginatedApiList(HISTORY_ENDPOINT);
     const [reportModalVisible, setReportModalVisible] = useState(false);
     const [selectedTripId, setSelectedTripId] = useState(null);
-    const pageRef = useRef(1);
-    const hasMoreRef = useRef(true);
-    const loadingRef = useRef(false);
 
     useEffect(() => {
         setTabsLocked(reportModalVisible);
@@ -38,57 +40,24 @@ export default function HistoryScreen() {
         };
     }, [reportModalVisible, setTabsLocked, setTabsLockCloseHandler]);
 
-    const fetchHistory = useCallback(async (pageNumber = 1, append = false) => {
-        if (loadingRef.current || (append && !hasMoreRef.current)) return;
-
-        loadingRef.current = true;
-        if (append) setLoadingMore(true);
-        else setLoading(true);
-
-        try {
-            const response = await fetch(`${API_ROUTES.BASE_URL}/trips/history?page=${pageNumber}&per_page=12`, {
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'Accept': 'application/json'
-                }
-            });
-            const data = await response.json();
-            if (response.ok) {
-                const pageItems = Array.isArray(data) ? data : (data.data || []);
-                const lastPage = Array.isArray(data) ? pageNumber : Number(data.last_page || pageNumber);
-
-                setTrips((previousTrips) => append ? [...previousTrips, ...pageItems] : pageItems);
-                pageRef.current = pageNumber;
-                hasMoreRef.current = pageNumber < lastPage;
-            }
-        } catch (error) {
-            console.error("Error fetching history", error);
-        } finally {
-            loadingRef.current = false;
-            setLoading(false);
-            setLoadingMore(false);
-        }
-    }, [token]);
-
-    useFocusEffect(
-        useCallback(() => {
-            pageRef.current = 1;
-            hasMoreRef.current = true;
-            fetchHistory(1, false);
-        }, [fetchHistory])
-    );
+    useFocusEffect(reload);
 
     const getStatusColor = (state) => {
-        const s = (state || '').toLowerCase();
-        if (s === 'completado' || s === 'completed' || s === 'finished' || s === 'finalizado') {
+        const normalizedState = (state || '').toLowerCase();
+        if (normalizedState === 'completado' || normalizedState === 'completed' || normalizedState === 'finished' || normalizedState === 'finalizado') {
             return theme.dark
                 ? { bg: '#173B2A', text: '#86EFAC', label: 'Completado' }
                 : { bg: '#E8F5E9', text: '#2E7D32', label: 'Completado' };
         }
-        if (s === 'cancelado' || s === 'cancelled') {
+        if (normalizedState === 'cancelado' || normalizedState === 'cancelled') {
             return theme.dark
                 ? { bg: '#451A1A', text: '#FCA5A5', label: 'Cancelado' }
                 : { bg: '#FFEBEE', text: '#C62828', label: 'Cancelado' };
+        }
+        if (normalizedState === TRIP_STATUS.EXPIRADO || normalizedState === TRIP_STATUS.EXPIRED) {
+            return theme.dark
+                ? { bg: '#45300F', text: '#FCD34D', label: TRIP_EXPIRED_LABEL }
+                : { bg: '#FFF8E1', text: '#B45309', label: TRIP_EXPIRED_LABEL };
         }
         return theme.dark
             ? { bg: '#172B46', text: '#93C5FD', label: state || 'En curso' }
@@ -207,7 +176,7 @@ export default function HistoryScreen() {
             
             {loading ? (
                 <View style={styles.loadingContainer}>
-                    <ActivityIndicator animating={true} size="large" color={theme.colors.primary} />
+                    <Spinner size="large" color={theme.colors.primary} />
                     <Text style={{ marginTop: 12, color: theme.colors.onSurfaceVariant }}>Cargando tus trayectos...</Text>
                 </View>
             ) : (
@@ -221,17 +190,19 @@ export default function HistoryScreen() {
                     maxToRenderPerBatch={4}
                     windowSize={5}
                     removeClippedSubviews={Platform.OS === 'android'}
-                    onEndReached={() => fetchHistory(pageRef.current + 1, true)}
+                    onEndReached={loadMore}
                     onEndReachedThreshold={0.4}
                     ListFooterComponent={loadingMore ? (
-                        <ActivityIndicator style={styles.loadingMore} color={theme.colors.primary} />
+                        <Spinner style={styles.loadingMore} color={theme.colors.primary} />
                     ) : null}
-                    ListEmptyComponent={
+                    ListEmptyComponent={errorMessage ? (
+                        <ListErrorState message={errorMessage} onRetry={reload} />
+                    ) : (
                         <View style={styles.emptyContainer}>
                             <MaterialCommunityIcons name="map-marker-off-outline" size={48} color={theme.colors.onSurfaceVariant} />
                             <Text style={[styles.emptyText, { color: theme.colors.onSurfaceVariant }]}>No hay viajes registrados aún.</Text>
                         </View>
-                    }
+                    )}
                 />
             )}
 

@@ -1,4 +1,6 @@
-const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL;
+import { requireEnvValue } from "../core/config/env";
+
+const API_BASE_URL = requireEnvValue("EXPO_PUBLIC_API_URL", process.env.EXPO_PUBLIC_API_URL);
 
 export const API_ROUTES = {
 	BASE_URL: API_BASE_URL,
@@ -39,6 +41,11 @@ export const API_ROUTES = {
 	UPDATE_DRIVER_LOCATION: `${API_BASE_URL}/driver/location`,
 	SET_DRIVER_OFFLINE: `${API_BASE_URL}/driver/offline`,
 	NEARBY_DRIVERS: `${API_BASE_URL}/drivers/nearby`,
+	REQUEST_DISCONNECT: `${API_BASE_URL}/driver/request-disconnect`,
+
+	// Misc
+	COMPLAINTS: `${API_BASE_URL}/complaints`,
+	DEVICES: `${API_BASE_URL}/devices`,
 };
 
 export default API_ROUTES;

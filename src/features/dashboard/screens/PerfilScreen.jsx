@@ -1,21 +1,34 @@
 import { useState, useEffect } from "react";
-import { View, StyleSheet, ScrollView, Alert, TouchableOpacity } from "react-native";
+import { View, StyleSheet, ScrollView, TouchableOpacity } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Card, Text, Avatar, Divider, Switch, List, useTheme, Button } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useAppContext } from "../../../shared/contexts/AppContext";
 import ReasonModal from "../../../shared/components/ReasonModal";
-import { createEcho } from "../../../core/services/echo";
 import { API_ROUTES } from "../../../Config/Routes";
+import { authorizedFetch, getApiErrorMessage } from "../../../core/services/authorizedFetch";
+import { CONNECTION_ERROR_MESSAGE } from "../../../core/constants/http";
+import { submitComplaint } from "../services/complaintApiService";
 import { SHADOWS, BORDER_RADIUS } from "../../../core/constants/theme";
+import { isUserDriver } from "../../../core/utils/normalization";
+import { getUserInitials } from "../../../core/utils/stringUtils";
 import AppModal from "../../../shared/components/AppModal";
+import { useDriverDisconnectContext } from "../contexts/DriverDisconnectContext";
+
+const COMPLAINT_SUBJECT = "Queja General";
+const COMPLAINT_FALLBACK_ERROR = "No se pudo enviar la queja.";
+const COMPLAINT_SENT_MESSAGE = "Tu queja ha sido registrada con éxito.";
 
 export default function PerfilScreen() {
     const { user, token, showAlert, isDarkTheme, toggleTheme, logout, setTabsLocked, setTabsLockCloseHandler } = useAppContext();
+    const {
+        disconnectModalVisible,
+        setDisconnectModalVisible,
+        isWaitingDisconnect,
+        handleRequestDisconnect,
+    } = useDriverDisconnectContext();
     const theme = useTheme();
     const [showLogoutDialog, setShowLogoutDialog] = useState(false);
-    const [disconnectModalVisible, setDisconnectModalVisible] = useState(false);
-    const [isWaitingDisconnect, setIsWaitingDisconnect] = useState(false);
     const [complaintModalVisible, setComplaintModalVisible] = useState(false);
     const [isSendingComplaint, setIsSendingComplaint] = useState(false);
     const [ratings, setRatings] = useState([]);
@@ -37,7 +50,7 @@ export default function PerfilScreen() {
             setTabsLocked(false);
             setTabsLockCloseHandler(null);
         };
-    }, [complaintModalVisible, isSendingComplaint, setTabsLocked, setTabsLockCloseHandler]);
+    }, [showLogoutDialog, disconnectModalVisible, complaintModalVisible, isSendingComplaint, setTabsLocked, setTabsLockCloseHandler]);
 
     useEffect(() => {
         let cancelled = false;
@@ -45,15 +58,16 @@ export default function PerfilScreen() {
         const fetchRatings = async () => {
             if (!token) return;
             try {
-                const response = await fetch(API_ROUTES.RATINGS, {
-                    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-                });
-                if (!response.ok) return;
+                const response = await authorizedFetch(API_ROUTES.RATINGS);
+                if (!response.ok) {
+                    console.error("No se pudo cargar el resumen de calificaciones, HTTP", response.status);
+                    return;
+                }
                 const data = await response.json();
                 const pageItems = Array.isArray(data) ? data : (data.data || []);
                 if (!cancelled) setRatings(pageItems);
             } catch (error) {
-                console.warn("No se pudo cargar el resumen de calificaciones:", error);
+                console.error("No se pudo cargar el resumen de calificaciones:", error);
             }
         };
 
@@ -79,96 +93,30 @@ export default function PerfilScreen() {
         </View>
     );
 
-    // Escuchar WebSocket para desconexión por si el conductor se queda en esta pantalla
-    useEffect(() => {
-        if (user?.role !== 'conductor' || !user?.id || !token) return undefined;
-
-        const echo = createEcho(token);
-        const channel = echo.private(`driver.${user.id}`);
-
-        channel.listen('.driver.disconnect.approved', () => {
-            setIsWaitingDisconnect(false);
-            showAlert("Desconexión Aprobada", "El administrador aprobó tu desconexión.", "success");
-        });
-
-        channel.listen('.driver.disconnect.rejected', () => {
-            setIsWaitingDisconnect(false);
-            Alert.alert("Desconexión Rechazada", "El administrador denegó tu solicitud de desconexión.");
-            showAlert("Desconexión Rechazada", "El administrador denegó tu solicitud de desconexión.", "error");
-        });
-
-        return () => {
-            echo.leave(`driver.${user.id}`);
-            echo.disconnect();
-        };
-    }, [user?.id, user?.role, token]);
-
     const handleLogout = () => {
         setShowLogoutDialog(false);
         logout();
-    };
-
-    const handleRequestDisconnect = async (reason) => {
-        setDisconnectModalVisible(false);
-        setIsWaitingDisconnect(true);
-        try {
-            const API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8000/api';
-            const response = await fetch(`${API_URL}/driver/request-disconnect`, {
-                method: "POST",
-                headers: {
-                    Authorization: `Bearer ${token}`,
-                    "Content-Type": "application/json",
-                },
-                body: JSON.stringify({ reason })
-            });
-            const data = await response.json();
-            setIsWaitingDisconnect(false);
-            if (!response.ok) {
-                if (showAlert) showAlert("Error", data.error || "No se pudo solicitar la desconexión.", "error");
-                else alert(data.error || "No se pudo solicitar la desconexión.");
-            } else {
-                if (showAlert) showAlert("Enviado", "Solicitud de desconexión enviada al administrador.", "success");
-                else alert("Solicitud de desconexión enviada al administrador.");
-            }
-        } catch (e) {
-            setIsWaitingDisconnect(false);
-            if (showAlert) showAlert("Error", "Error de conexión al servidor.", "error");
-            else alert("Error de conexión al servidor.");
-        }
     };
 
     const handleSendComplaint = async (reason) => {
         setComplaintModalVisible(false);
         setIsSendingComplaint(true);
         try {
-            const API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8000/api';
-            const response = await fetch(`${API_URL}/complaints`, {
-                method: "POST",
-                headers: {
-                    Authorization: `Bearer ${token}`,
-                    "Content-Type": "application/json",
-                },
-                body: JSON.stringify({ subject: "Queja General", description: reason })
+            const { ok: isSuccessful, data } = await submitComplaint({
+                subject: COMPLAINT_SUBJECT,
+                description: reason,
             });
-            const data = await response.json();
-            setIsSendingComplaint(false);
-            if (!response.ok) {
-                if (showAlert) showAlert("Error", data.error || data.message || "No se pudo enviar la queja.", "error");
-                else alert(data.error || data.message || "No se pudo enviar la queja.");
+            if (isSuccessful) {
+                showAlert("Enviado", COMPLAINT_SENT_MESSAGE, "success");
             } else {
-                if (showAlert) showAlert("Enviado", "Tu queja ha sido registrada con éxito.", "success");
-                else alert("Tu queja ha sido registrada con éxito.");
+                showAlert("Error", getApiErrorMessage(data, COMPLAINT_FALLBACK_ERROR), "error");
             }
-        } catch (e) {
+        } catch (complaintError) {
+            console.error("Error al enviar queja:", complaintError);
+            showAlert("Error", CONNECTION_ERROR_MESSAGE, "error");
+        } finally {
             setIsSendingComplaint(false);
-            if (showAlert) showAlert("Error", "Error de conexión al servidor.", "error");
-            else alert("Error de conexión al servidor.");
         }
-    };
-
-    const getInitials = (name) => {
-        if (!name) return "U";
-        return name.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase();
     };
 
     return (
@@ -179,7 +127,7 @@ export default function PerfilScreen() {
                     <View style={[styles.avatarGlow, { borderColor: theme.colors.primary }]}>
                         <Avatar.Text
                             size={68}
-                            label={getInitials(user?.name || user?.nombre)} 
+                            label={getUserInitials(user?.name || user?.nombre, "U")} 
                             style={[styles.avatar, { backgroundColor: theme.colors.primary }]}
                             labelStyle={styles.avatarLabel}
                         />
@@ -189,7 +137,7 @@ export default function PerfilScreen() {
                     </Text>
                     <View style={[styles.roleBadge, { backgroundColor: theme.colors.primary + '15' }]}>
                         <MaterialCommunityIcons 
-                            name={user?.role === 'conductor' ? 'steering' : 'account'} 
+                            name={isUserDriver(user) ? 'steering' : 'account'} 
                             size={14} 
                             color={theme.colors.primary} 
                             style={{ marginRight: 6 }} 
@@ -248,7 +196,7 @@ export default function PerfilScreen() {
                             Acciones
                         </Text>
                         
-                        {(user?.role?.toLowerCase() === 'conductor' || user?.rol?.toLowerCase() === 'conductor') ? (
+                        {isUserDriver(user) ? (
                             <List.Item
                                 title={isWaitingDisconnect ? "Desconexión Solicitada..." : "Solicitar Desconexión"}
                                 description="Pide permiso al administrador para salir de línea"

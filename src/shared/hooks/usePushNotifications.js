@@ -2,8 +2,10 @@ import { useState, useEffect, useRef } from 'react';
 import { Platform } from 'react-native';
 import * as Device from 'expo-device';
 import Constants from 'expo-constants';
-import axios from 'axios';
 import { useAppContext } from '../contexts/AppContext';
+import { API_ROUTES } from '../../Config/Routes';
+import { authorizedFetch } from '../../core/services/authorizedFetch';
+import { HTTP_METHODS } from '../../core/constants/http';
 
 export const usePushNotifications = () => {
     const { user, token, isLoading } = useAppContext();
@@ -43,13 +45,13 @@ export const usePushNotifications = () => {
                 const deviceToken = await registerForPushNotificationsAsync(Notifications);
                 if (deviceToken && isMounted) {
                     setExpoPushToken(deviceToken);
-                    sendTokenToBackend(deviceToken, token);
+                    sendTokenToBackend(deviceToken);
                 }
 
                 if (isMounted) {
                     notificationListener.current = Notifications.addNotificationReceivedListener(setNotification);
-                    responseListener.current = Notifications.addNotificationResponseReceivedListener(response => {
-                        console.log("Notification Clicked: ", response);
+                    responseListener.current = Notifications.addNotificationResponseReceivedListener(notificationResponse => {
+                        console.log("Notification Clicked: ", notificationResponse);
                     });
                 }
             } catch (error) {
@@ -68,30 +70,26 @@ export const usePushNotifications = () => {
                 if (responseListener.current && typeof responseListener.current.remove === 'function') {
                     responseListener.current.remove();
                 }
-            } catch (e) {
-                console.warn('Error removing notification subscription:', e);
+            } catch (removeError) {
+                console.warn('Error removing notification subscription:', removeError);
             }
         };
-    }, [isLoading, user?.id, token]);
+    }, [isLoading, user?.id, Boolean(token)]);
 
-    async function sendTokenToBackend(expoToken, userToken) {
+    async function sendTokenToBackend(expoToken) {
         try {
-            await axios.post(
-                `${process.env.EXPO_PUBLIC_API_URL || 'http://192.168.10.96:8000/api'}/devices`,
-                {
+            const response = await authorizedFetch(API_ROUTES.DEVICES, {
+                method: HTTP_METHODS.POST,
+                body: JSON.stringify({
                     expo_token: expoToken,
                     device_name: Device.deviceName || 'Unknown Device',
-                },
-                {
-                    headers: {
-                        Authorization: `Bearer ${userToken}`,
-                        'Content-Type': 'application/json',
-                    },
-                }
-            );
-            console.log('Token de Expo enviado al backend exitosamente.');
+                }),
+            });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
         } catch (error) {
-            console.error('Error enviando token de Expo al backend:', error.response?.data || error.message);
+            console.error('Error enviando token de Expo al backend:', error);
         }
     }
 
@@ -112,8 +110,8 @@ export const usePushNotifications = () => {
             let finalStatus = existingStatus;
             
             if (existingStatus !== 'granted') {
-                const { status } = await Notifications.requestPermissionsAsync();
-                finalStatus = status;
+                const { status: requestedStatus } = await Notifications.requestPermissionsAsync();
+                finalStatus = requestedStatus;
             }
             
             if (finalStatus !== 'granted') {
@@ -123,9 +121,12 @@ export const usePushNotifications = () => {
             
             try {
                 // Obtenemos el Expo Push Token con el projectId del app.json
-                token = (await Notifications.getExpoPushTokenAsync({
-                    projectId: "dcd105ec-ff3f-48eb-8d33-11cf9dbe647e"
-                })).data;
+                const projectId = Constants.expoConfig?.extra?.eas?.projectId;
+                if (!projectId) {
+                    console.error('Falta extra.eas.projectId en app.json; no se puede obtener el Expo Push Token.');
+                    return;
+                }
+                token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
                 console.log("Expo Push Token obtenido: ", token);
             } catch (error) {
                 console.error("Error al obtener Expo Push Token: ", error);

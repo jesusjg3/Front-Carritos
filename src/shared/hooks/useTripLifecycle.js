@@ -1,107 +1,292 @@
-import { useState, useEffect, useRef } from "react";
-import * as Location from "expo-location";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { createEcho } from "../../core/services/echo";
-import { API_ROUTES } from "../../Config/Routes";
+import { getApiErrorMessage } from "../../core/services/authorizedFetch";
 import { useAppContext } from "../contexts/AppContext";
 import { DRIVER_REQUEST_DISPLAY_MS } from "../../core/constants/timing";
+import { HTTP_STATUS, CONNECTION_ERROR_MESSAGE } from "../../core/constants/http";
+import {
+  TRIP_STATE_IDS,
+  PASSENGER_STATUS,
+  NEW_TRIP_REQUEST_EVENT,
+  TRIP_EXPIRED_EVENT,
+  TRIP_REQUEST_RETRIED_EVENT,
+  TRIP_EXPIRED_ALERT_TITLE,
+} from "../../features/dashboard/constants/dashboardConstants";
+import {
+  fetchCurrentActiveTrip,
+  acceptTripRequest,
+  acceptPassengerRequest,
+  rejectPassengerRequest,
+  startTripRoute,
+  finishTripRoute,
+  boardPassenger,
+  dropOffPassenger,
+  cancelPassengerTrip,
+  requestNewTrip,
+  cancelTrip as cancelTripRequest,
+} from "../../features/dashboard/services/tripApiService";
+import {
+  appendUniqueJoinRequest,
+  setPassengerStatus,
+  withoutRequest,
+  buildQueuedRideRequest,
+  normalizeTripData,
+  resolveOriginAddress,
+  buildTripCreationPayload,
+} from "./tripLifecycleHelpers";
 
 export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
   const { showAlert } = useAppContext();
+  // Keyed on presence, not value: a refreshed token must not tear down the
+  // sockets (Echo reads the current token lazily on every channel auth).
+  const isAuthenticated = Boolean(token);
   const [requestQueue, setRequestQueue] = useState([]);
   const [echoInstance, setEchoInstance] = useState(null);
   const [isSearching, setIsSearching] = useState(false);
   const [activeTrip, setActiveTrip] = useState(null);
+  const [isActionInFlight, setIsActionInFlight] = useState(false);
   const activeTripIdRef = useRef(null);
-  
+  const actionInFlightRef = useRef(false);
+  const rejectPassengerRef = useRef(null);
+
   useEffect(() => {
     activeTripIdRef.current = activeTrip?.id;
   }, [activeTrip?.id]);
+
   const [lastRequestParams, setLastRequestParams] = useState(null);
   const lastRequestParamsRef = useRef(null);
 
   useEffect(() => {
     lastRequestParamsRef.current = lastRequestParams;
   }, [lastRequestParams]);
+
   const [requestAttempt, setRequestAttempt] = useState(0);
-  const tripTimeoutRef = useRef(null);
   const [tripToRate, setTripToRate] = useState(null);
   const [incomingRequests, setIncomingRequests] = useState([]);
   const incomingRequest = incomingRequests[0] || null;
   const requestTimersRef = useRef(new Map());
 
-  const appendIncomingRequest = (event) => {
-    setIncomingRequests((prev) => {
-      const eventKey = `${event.trip_id || event.trip?.id || "trip"}:${event.passenger?.id || event.passenger_id || "passenger"}`;
-      const alreadyQueued = prev.some((item) =>
-        `${item.trip_id || item.trip?.id || "trip"}:${item.passenger?.id || item.passenger_id || "passenger"}` === eventKey,
-      );
-      return alreadyQueued ? prev : [...prev, event];
-    });
+  const resetTripState = () => {
+    setActiveTrip(null);
+    setIsSearching(false);
+    setRequestAttempt(0);
+    setLastRequestParams(null);
+  };
+
+  /**
+   * Double taps and socket races must not fire the same mutation twice, so
+   * only one trip action runs at a time. Skipped calls resolve to false.
+   */
+  const runExclusive = async (tripAction) => {
+    if (actionInFlightRef.current) return false;
+    actionInFlightRef.current = true;
+    setIsActionInFlight(true);
+    try {
+      return await tripAction();
+    } finally {
+      actionInFlightRef.current = false;
+      setIsActionInFlight(false);
+    }
+  };
+
+  const reportActionFailure = (title, responsePayload, prefix) =>
+    showAlert(title, `${prefix}: ${getApiErrorMessage(responsePayload)}`, "error");
+
+  const reportConnectionFailure = (logContext, connectionError) => {
+    console.error(logContext, connectionError);
+    showAlert("Error de Conexión", CONNECTION_ERROR_MESSAGE, "error");
   };
 
   // Recuperar viaje activo al cargar (State Recovery)
   useEffect(() => {
     const fetchCurrentTrip = async () => {
-      if (!user || !token) return;
+      if (!user || !isAuthenticated) return;
       try {
-        const response = await fetch(`${API_ROUTES.TRIPS}/current`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        });
+        const { ok: isSuccessful, data: currentTripData } =
+          await fetchCurrentActiveTrip();
 
-        if (response.ok) {
-          const data = await response.json();
-          if (data.trip) {
-            setActiveTrip(data.trip);
-            // Si el pasajero recupera su viaje y está en REQUESTED, mostramos "Buscando"
-            if (data.trip.state?.name === 'SOLICITADO' && isPasajero) {
-                setIsSearching(true);
-            }
+        if (isSuccessful && currentTripData?.trip) {
+          setActiveTrip(currentTripData.trip);
+          // Si el pasajero recupera su viaje y está en REQUESTED, mostramos "Buscando"
+          if (
+            currentTripData.trip.state_id === TRIP_STATE_IDS.REQUESTED &&
+            isPasajero
+          ) {
+            setIsSearching(true);
           }
         }
-      } catch (error) {
-        console.error("Error recovering current trip:", error);
+      } catch (recoveryError) {
+        console.error("Error recovering current trip:", recoveryError);
       }
     };
 
     fetchCurrentTrip();
-  }, [user?.id, token, isPasajero]);
+  }, [user?.id, isAuthenticated, isPasajero]);
 
-  // Helper para normalizar la estructura del viaje y asegurar coordenadas accesibles
-  const normalizeTripData = (trip, extraDriverData = {}) => {
-    if (!trip || !trip.driver) return trip;
-
-    // Prioridad: 1. Datos explícitos extra, 2. Coordenadas planas, 3. Objeto location
-    const lat = parseFloat(
-      extraDriverData.latitude ||
-        trip.driver.latitude ||
-        trip.driver.location?.latitude ||
-        0,
-    );
-    const lng = parseFloat(
-      extraDriverData.longitude ||
-        trip.driver.longitude ||
-        trip.driver.location?.longitude ||
-        0,
+  const handleNewTripRequest = (eventPayload) => {
+    const requestId = eventPayload.id;
+    setRequestQueue((previousQueue) =>
+      requestId && previousQueue.some((candidate) => candidate.id === requestId)
+        ? previousQueue
+        : [...previousQueue, buildQueuedRideRequest(eventPayload)],
     );
 
-    return {
-      ...trip,
-      driver: {
-        ...trip.driver,
-        ...extraDriverData,
-        location: {
-          ...(trip.driver.location || {}),
-          latitude: lat,
-          longitude: lng,
-          last_update: extraDriverData.timestamp || new Date().toISOString(),
-        },
-        // Propiedades raíz normalizadas para la UI
-        latitude: lat,
-        longitude: lng,
-      },
-    };
+    if (requestId && !requestTimersRef.current.has(requestId)) {
+      const timerIdentifier = setTimeout(() => {
+        setRequestQueue((previousQueue) => withoutRequest(previousQueue, requestId));
+        requestTimersRef.current.delete(requestId);
+      }, DRIVER_REQUEST_DISPLAY_MS);
+      requestTimersRef.current.set(requestId, timerIdentifier);
+    }
+  };
+
+  const subscribeDriversBroadcast = (echoClient) => {
+    echoClient
+      .private("drivers")
+      .listen(".TripTaken", (eventPayload) =>
+        setRequestQueue((previousQueue) => withoutRequest(previousQueue, eventPayload.id)),
+      )
+      .listen(".TripCancelled", (eventPayload) => {
+        setRequestQueue((previousQueue) => withoutRequest(previousQueue, eventPayload.id));
+        setActiveTrip((previousActiveTrip) => {
+          if (previousActiveTrip && previousActiveTrip.id === eventPayload.id) {
+            showAlert("Viaje Cancelado", "El viaje ha sido cancelado.", "warning");
+            setIsSearching(false);
+            return null;
+          }
+          return previousActiveTrip;
+        });
+      });
+  };
+
+  const showDestinationReached = (eventPayload) =>
+    showAlert("¡Destino alcanzado!", "¡Has llegado a tu destino!", "success", {
+      onConfirm: () => setTripToRate(eventPayload.trip),
+    });
+
+  // A cancel can arrive while the passenger is still searching (no activeTrip
+  // yet), so the id of the pending request is the fallback to match against.
+  const isEventForTrackedTrip = (eventPayload) => {
+    const trackedTripId =
+      activeTripIdRef.current ?? lastRequestParamsRef.current?.tripId;
+    if (!trackedTripId) return false;
+    const incomingTripId = eventPayload.trip?.id || eventPayload.id;
+    return !incomingTripId || trackedTripId === incomingTripId;
+  };
+
+  const handleTripUpdate = (eventPayload, statusMessage) => {
+    setIsSearching(false);
+    setActiveTrip(() => normalizeTripData(eventPayload.trip));
+    if (statusMessage === "TripAccepted") {
+      showAlert("¡Conductor en camino!", "¡Tu conductor va en camino!", "success");
+    }
+  };
+
+  const handleDriverCancelledOwnTrip = (eventPayload) => {
+    if (!isEventForTrackedTrip(eventPayload)) return;
+    resetTripState();
+    setTripToRate(null);
+    const cancelReasonText =
+      eventPayload.reason ||
+      eventPayload.trip?.cancel_reason ||
+      "El viaje ha sido cancelado por el conductor.";
+    showAlert("Viaje Cancelado", cancelReasonText, "info");
+  };
+
+  const handleTripExpired = (eventPayload) => {
+    // A passenger has one live request and retries recreate it under a new id,
+    // so the expired id cannot be matched reliably against the tracked one.
+    resetTripState();
+    showAlert(TRIP_EXPIRED_ALERT_TITLE, eventPayload.message, "info");
+  };
+
+  // The server re-sent the unanswered request as a new trip: follow its id and show the real attempt number.
+  const handleTripRequestRetried = (eventPayload) => {
+    setRequestAttempt(eventPayload.attempt);
+    setLastRequestParams((previousParams) =>
+      previousParams ? { ...previousParams, tripId: eventPayload.trip_id } : previousParams,
+    );
+  };
+
+  const handleDriverDroppedRequest = (eventPayload) => {
+    setActiveTrip(null);
+    setTripToRate(null);
+
+    if (eventPayload.reason === "auto_retry" && lastRequestParamsRef.current) {
+      // Auto-retry silencioso. A re-request starts a new server-side chain, so the counter starts again too.
+      const { ubicacion, destinoSeleccionado, distance, passengersCount, customOriginName } =
+        lastRequestParamsRef.current;
+      setRequestAttempt(0);
+      requestTrip(ubicacion, destinoSeleccionado, distance, passengersCount, customOriginName);
+      return;
+    }
+    setIsSearching(false);
+    setRequestAttempt(0);
+    // The passenger was never accepted, so a rejected join request must not be reported as a driver
+    // cancellation. This branch is only reached when the screen lost the data needed to re-request.
+    if (eventPayload.reason === "auto_retry") {
+      showAlert("Sin conductor disponible", "No encontramos un conductor para tu solicitud. Intenta de nuevo.", "info");
+      return;
+    }
+    showAlert("Viaje Cancelado", "El conductor ha cancelado tu solicitud.", "info");
+  };
+
+  const subscribePassengerChannel = (echoClient) => {
+    echoClient
+      .private(`passenger.${user.id}`)
+      .listen(".TripAccepted", (eventPayload) => handleTripUpdate(eventPayload, "TripAccepted"))
+      .listen(".TripStarted", (eventPayload) => handleTripUpdate(eventPayload, "TripStarted"))
+      .listen(".TripLocationUpdated", (eventPayload) =>
+        setActiveTrip((previousActiveTrip) => normalizeTripData(previousActiveTrip, eventPayload)),
+      )
+      .listen(".TripCancelled", handleDriverCancelledOwnTrip)
+      .listen(".PassengerCancelledTrip", handleDriverDroppedRequest)
+      .listen(TRIP_EXPIRED_EVENT, handleTripExpired)
+      .listen(TRIP_REQUEST_RETRIED_EVENT, handleTripRequestRetried)
+      .listen(".PassengerBoarded", (eventPayload) =>
+        setActiveTrip((previousActiveTrip) =>
+          setPassengerStatus(previousActiveTrip, eventPayload.passenger_id, PASSENGER_STATUS.BOARDED),
+        ),
+      )
+      .listen(".PassengerDroppedOff", (eventPayload) => {
+        resetTripState();
+        showDestinationReached(eventPayload);
+      })
+      .listen(".TripFinished", (eventPayload) => {
+        if (!isEventForTrackedTrip(eventPayload)) return;
+        resetTripState();
+        showDestinationReached(eventPayload);
+      });
+  };
+
+  const subscribeDriverChannel = (echoClient) => {
+    const updatePassenger = (eventPayload, status) =>
+      setActiveTrip((previousActiveTrip) =>
+        setPassengerStatus(previousActiveTrip, eventPayload.passenger_id, status),
+      );
+
+    echoClient
+      .private(`driver.${user.id}`)
+      .listen(NEW_TRIP_REQUEST_EVENT, handleNewTripRequest)
+      .listen(".PassengerJoinRequested", (eventPayload) =>
+        setIncomingRequests((previousRequests) =>
+          appendUniqueJoinRequest(previousRequests, eventPayload),
+        ),
+      )
+      .listen(".PassengerCancelledTrip", (eventPayload) =>
+        updatePassenger(eventPayload, PASSENGER_STATUS.CANCELLED),
+      )
+      .listen(".PassengerBoarded", (eventPayload) =>
+        updatePassenger(eventPayload, PASSENGER_STATUS.BOARDED),
+      )
+      .listen(".PassengerDroppedOff", (eventPayload) =>
+        updatePassenger(eventPayload, PASSENGER_STATUS.DROPPED_OFF),
+      );
+  };
+
+  const clearRequestTimers = () => {
+    requestTimersRef.current.forEach((timerIdentifier) => clearTimeout(timerIdentifier));
+    requestTimersRef.current.clear();
   };
 
   // 1. Conexión Websocket Global (Echo) - NO DEPENDE DE activeTrip.id
@@ -109,763 +294,350 @@ export const useTripLifecycle = (user, token, isOnline, isPasajero) => {
     // Los conductores reciben solicitudes globales solo cuando están en línea.
     // El pasajero debe mantener Echo conectado aunque isOnline sea falso para
     // poder recibir la aceptación en su canal privado.
-    if (token && (isPasajero || isOnline)) {
-      const echo = createEcho(token);
-      setEchoInstance(echo);
-
-      if (!isPasajero && isOnline) {
-        const channel = echo.private("drivers");
-        channel
-        .listen(".NewTripRequest", (event) => {
-          const passengersCount =
-            event.passengers_count || event.passenger_count || 1;
-          const requestId = event.id;
-          setRequestQueue((prev) => {
-            if (requestId && prev.some((request) => request.id === requestId)) return prev;
-            return [
-              ...prev,
-              {
-                ...event,
-                expiresAt: Date.now() + DRIVER_REQUEST_DISPLAY_MS,
-                origin: event.origin_address || "Ubicación desconocida",
-                destination: event.destination_address || "Destino desconocido",
-                distance: event.distance
-                  ? `${event.distance} km`
-                  : "Calculando...",
-                passengers_count: passengersCount,
-              },
-            ];
-          });
-
-          if (requestId && !requestTimersRef.current.has(requestId)) {
-            const timer = setTimeout(() => {
-              setRequestQueue((prev) => prev.filter((request) => request.id !== requestId));
-              requestTimersRef.current.delete(requestId);
-            }, DRIVER_REQUEST_DISPLAY_MS);
-            requestTimersRef.current.set(requestId, timer);
-          }
-        })
-        .listen(".TripTaken", (event) =>
-          setRequestQueue((prev) => prev.filter((req) => req.id != event.id)),
-        )
-        .listen(".TripCancelled", (event) => {
-          setRequestQueue((prev) => prev.filter((req) => req.id != event.id));
-          setActiveTrip((prev) => {
-            if (prev && prev.id == event.id) {
-              showAlert(
-                "Viaje Cancelado",
-                "El viaje ha sido cancelado.",
-                "warning",
-              );
-              setIsSearching(false);
-              return null;
-            }
-            return prev;
-          });
-        });
-      }
-
-      if (user?.id) {
-        // Passenger specific channel
-        if (isPasajero) {
-          const passengerChannel = echo.private(`passenger.${user.id}`);
-          
-          const handleTripUpdate = (event, statusMsg) => {
-            if (tripTimeoutRef.current) {
-              clearTimeout(tripTimeoutRef.current);
-              tripTimeoutRef.current = null;
-            }
-            setIsSearching(false);
-            setActiveTrip((prev) => normalizeTripData(event.trip));
-            if (statusMsg === "TripAccepted")
-              showAlert("¡Conductor en camino!", "¡Tu conductor va en camino!", "success");
-          };
-
-          passengerChannel
-            .listen(".TripAccepted", (e) => handleTripUpdate(e, "TripAccepted"))
-            .listen(".TripStarted", (e) => handleTripUpdate(e, "TripStarted"))
-            .listen(".TripLocationUpdated", (event) => {
-              setActiveTrip((prev) => normalizeTripData(prev, event));
-            })
-            .listen(".TripCancelled", (event) => {
-              if (!activeTripIdRef.current) return;
-              const incomingId = event.trip?.id || event.id;
-              if (incomingId && activeTripIdRef.current !== incomingId) return;
-
-              if (tripTimeoutRef.current) {
-                clearTimeout(tripTimeoutRef.current);
-                tripTimeoutRef.current = null;
-              }
-              setActiveTrip(null);
-              setIsSearching(false);
-              setTripToRate(null);
-              setRequestAttempt(0);
-              const motivo = event.reason || event.trip?.cancel_reason || "El viaje ha sido cancelado por el conductor.";
-              showAlert("Viaje Cancelado", motivo, "info");
-            })
-            .listen(".PassengerCancelledTrip", (event) => {
-              if (tripTimeoutRef.current) {
-                clearTimeout(tripTimeoutRef.current);
-                tripTimeoutRef.current = null;
-              }
-              setActiveTrip(null);
-              setTripToRate(null);
-              
-              if (event.reason === 'auto_retry' && lastRequestParamsRef.current) {
-                // Auto-retry silently
-                requestTrip(
-                  lastRequestParamsRef.current.ubicacion,
-                  lastRequestParamsRef.current.destinoSeleccionado,
-                  lastRequestParamsRef.current.distance,
-                  lastRequestParamsRef.current.passengersCount,
-                  lastRequestParamsRef.current.customOriginName
-                );
-              } else {
-                setIsSearching(false);
-                setRequestAttempt(0);
-                showAlert("Viaje Cancelado", "El conductor ha cancelado tu solicitud.", "info");
-              }
-            })
-            .listen(".PassengerBoarded", (event) => {
-              setActiveTrip((prev) => {
-                if (!prev) return prev;
-                return {
-                  ...prev,
-                  passengers: prev.passengers?.map(p => 
-                    p.id === event.passenger_id ? { ...p, status: 'boarded' } : p
-                  )
-                };
-              });
-            })
-            .listen(".PassengerDroppedOff", (event) => {
-              if (tripTimeoutRef.current) {
-                clearTimeout(tripTimeoutRef.current);
-                tripTimeoutRef.current = null;
-              }
-              setActiveTrip(null);
-              setIsSearching(false);
-              setRequestAttempt(0);
-              showAlert("¡Destino alcanzado!", "¡Has llegado a tu destino!", "success", {
-                onConfirm: () => setTripToRate(event.trip)
-              });
-            })
-            .listen(".TripFinished", (event) => {
-              if (!activeTripIdRef.current) return;
-              const incomingId = event.trip?.id || event.id;
-              if (incomingId && activeTripIdRef.current !== incomingId) return;
-
-              if (tripTimeoutRef.current) {
-                clearTimeout(tripTimeoutRef.current);
-                tripTimeoutRef.current = null;
-              }
-              setActiveTrip(null);
-              setIsSearching(false);
-              setRequestAttempt(0);
-              showAlert("¡Destino alcanzado!", "¡Has llegado a tu destino!", "success", {
-                onConfirm: () => setTripToRate(event.trip)
-              });
-            });
-        }
-        
-        // Driver specific channel for carpooling updates
-        if (!isPasajero) {
-          const driverChannel = echo.private(`driver.${user.id}`);
-          
-          driverChannel
-            .listen(".PassengerJoinRequested", (event) => {
-              appendIncomingRequest(event);
-            })
-            .listen(".PassengerCancelledTrip", (event) => {
-              setActiveTrip((prev) => {
-                if (!prev) return prev;
-                return {
-                  ...prev,
-                  passengers: prev.passengers?.map(p => 
-                    p.id === event.passenger_id ? { ...p, status: 'cancelled' } : p
-                  )
-                };
-              });
-            })
-            .listen(".PassengerBoarded", (event) => {
-              setActiveTrip((prev) => {
-                if (!prev) return prev;
-                return {
-                  ...prev,
-                  passengers: prev.passengers?.map(p => 
-                    p.id === event.passenger_id ? { ...p, status: 'boarded' } : p
-                  )
-                };
-              });
-            })
-            .listen(".PassengerDroppedOff", (event) => {
-              setActiveTrip((prev) => {
-                if (!prev) return prev;
-                return {
-                  ...prev,
-                  passengers: prev.passengers?.map(p => 
-                    p.id === event.passenger_id ? { ...p, status: 'dropped_off' } : p
-                  )
-                };
-              });
-            });
-        }
-      }
-
-      return () => {
-        echo.disconnect();
-        setEchoInstance(null);
-        requestTimersRef.current.forEach((timer) => clearTimeout(timer));
-        requestTimersRef.current.clear();
-        if (tripTimeoutRef.current) {
-          clearTimeout(tripTimeoutRef.current);
-          tripTimeoutRef.current = null;
-        }
-      };
-    } else {
-      requestTimersRef.current.forEach((timer) => clearTimeout(timer));
-      requestTimersRef.current.clear();
-      if (tripTimeoutRef.current) {
-        clearTimeout(tripTimeoutRef.current);
-        tripTimeoutRef.current = null;
-      }
+    if (!isAuthenticated || !(isPasajero || isOnline)) {
+      clearRequestTimers();
+      return undefined;
     }
-  }, [token, isOnline, user?.id, isPasajero]); // ¡Independiente de activeTrip!
+
+    const echoClient = createEcho();
+    setEchoInstance(echoClient);
+
+    if (!isPasajero) subscribeDriversBroadcast(echoClient);
+    if (user?.id && isPasajero) subscribePassengerChannel(echoClient);
+    if (user?.id && !isPasajero) subscribeDriverChannel(echoClient);
+
+    return () => {
+      echoClient.disconnect();
+      setEchoInstance(null);
+      clearRequestTimers();
+      // Pending offers belong to the online session that received them.
+      setRequestQueue([]);
+    };
+  }, [isAuthenticated, isOnline, user?.id, isPasajero]);
 
   // 2. Suscripciones Dinámicas para un Viaje Activo (Ubicación en Tiempo Real)
   useEffect(() => {
     if (!echoInstance || !activeTrip?.id) return;
 
     const tripChannelName = `trip.${activeTrip.id}`;
-    const channel = echoInstance.private(tripChannelName);
+    const dynamicTripChannel = echoInstance.private(tripChannelName);
 
-    const isDriverOfThisTrip = activeTrip.driver_id === user?.id || activeTrip.driver?.id === user?.id;
+    const isDriverOfThisTrip =
+      activeTrip.driver_id === user?.id ||
+      activeTrip.driver?.id === user?.id;
 
-    // Solo necesitamos escuchar actualizaciones si NO somos el conductor de este viaje
-    // (incluso si nuestra cuenta global es de tipo "conductor", podemos pedir un viaje como pasajero)
     if (!isDriverOfThisTrip) {
-      channel.listen(".TripLocationUpdated", (event) => {
-        setActiveTrip((prev) => normalizeTripData(prev, event));
+      dynamicTripChannel.listen(".TripLocationUpdated", (eventPayload) => {
+        setActiveTrip((previousActiveTrip) =>
+          normalizeTripData(previousActiveTrip, eventPayload),
+        );
       });
     }
 
     return () => {
-      // Cuando cambie el ID del viaje (o se acabe), en lugar de reiniciar todo Echo,
-      // solo salimos de la sala de escucha de este viaje específico.
       echoInstance.leave(tripChannelName);
     };
   }, [echoInstance, activeTrip?.id, isPasajero]);
 
-  // Limpiar timeout cuando el componente se desmonta
-  useEffect(() => {
-    return () => {
-      if (tripTimeoutRef.current) {
-        clearTimeout(tripTimeoutRef.current);
-        tripTimeoutRef.current = null;
-      }
-    };
-  }, []);
+  // --- ACCIONES DE API DESACOPLADAS ---
 
-  const resetTripState = () => {
-    setActiveTrip(null);
-    setIsSearching(false);
-    setRequestAttempt(0);
-    if (tripTimeoutRef.current) {
-      clearTimeout(tripTimeoutRef.current);
-      tripTimeoutRef.current = null;
-    }
-  };
+  const handleAcceptRequest = (currentRequest) =>
+    runExclusive(async () => {
+      if (!currentRequest) return false;
+      try {
+        const { ok: isSuccessful, status: httpStatus, data: responsePayload } =
+          await acceptTripRequest(currentRequest.id);
 
-  // --- ACCIONES DE API ---
-
-  const handleAcceptRequest = async (currentRequest) => {
-    if (!currentRequest) return;
-    try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${currentRequest.id}/accept`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-        },
-      );
-      const data = await response.json();
-
-      if (response.ok) {
-        setRequestQueue((prev) =>
-          prev.filter((request) => request.id !== currentRequest.id),
-        );
-        setActiveTrip(data);
-      } else {
-        if (response.status === 409)
-          showAlert(
-            "Viaje No Disponible",
-            "Este viaje ya fue tomado por otro conductor.",
-            "error",
-          );
-        else
-          showAlert(
-            "Error",
-            "Error al aceptar el viaje: " + (data.error || "Desconocido"),
-            "error",
-          );
-        setRequestQueue((prev) =>
-          prev.filter((request) => request.id !== currentRequest.id),
-        );
-      }
-    } catch (error) {
-      console.error(error);
-      showAlert(
-        "Error de Conexión",
-        "Error de conexión al aceptar el viaje.",
-        "error",
-      );
-    }
-  };
-
-  const handleAcceptPassenger = async () => {
-    if (!activeTrip || !incomingRequest) return;
-    const passengerId = incomingRequest.passenger?.id || incomingRequest.passenger_id;
-
-    try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${activeTrip.id}/accept-passenger`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-          body: JSON.stringify({ passenger_id: passengerId })
+        if (isSuccessful) {
+          setActiveTrip(responsePayload);
+        } else if (httpStatus === HTTP_STATUS.CONFLICT) {
+          showAlert("Viaje No Disponible", "Este viaje ya fue tomado por otro conductor.", "error");
+        } else {
+          reportActionFailure("Error", responsePayload, "Error al aceptar el viaje");
         }
-      );
-      const data = await response.json();
-
-      if (response.ok) {
-        setActiveTrip(data);
-        setIncomingRequests((prev) => prev.slice(1));
-        showAlert("Pasajero Aceptado", "El pasajero ha sido añadido a tu ruta.", "success");
-      } else {
-        showAlert("Error", "No se pudo aceptar al pasajero: " + (data.error || "Desconocido"), "error");
-        setIncomingRequests((prev) => prev.slice(1));
+        setRequestQueue((previousQueue) => withoutRequest(previousQueue, currentRequest.id));
+        return isSuccessful;
+      } catch (connectionError) {
+        reportConnectionFailure("Error al aceptar viaje:", connectionError);
+        return false;
       }
-    } catch (error) {
-      console.error("Error accepting passenger:", error);
-      showAlert("Error", "Hubo un problema al procesar la solicitud.", "error");
-      setIncomingRequests((prev) => prev.slice(1));
-    }
-  };
+    });
+
+  const dismissCurrentJoinRequest = () =>
+    setIncomingRequests((previousIncoming) => previousIncoming.slice(1));
+
+  const handleAcceptPassenger = () =>
+    runExclusive(async () => {
+      if (!activeTrip || !incomingRequest) return false;
+      const passengerId =
+        incomingRequest.passenger?.id || incomingRequest.passenger_id;
+
+      try {
+        const { ok: isSuccessful, data: responsePayload } =
+          await acceptPassengerRequest(activeTrip.id, passengerId);
+
+        if (isSuccessful) {
+          setActiveTrip(responsePayload);
+          showAlert("Pasajero Aceptado", "El pasajero ha sido añadido a tu ruta.", "success");
+        } else {
+          reportActionFailure("Error", responsePayload, "No se pudo aceptar al pasajero");
+        }
+        dismissCurrentJoinRequest();
+        return isSuccessful;
+      } catch (connectionError) {
+        reportConnectionFailure("Error accepting passenger:", connectionError);
+        dismissCurrentJoinRequest();
+        return false;
+      }
+    });
 
   const handleRejectRequest = (requestToReject) => {
-    setRequestQueue((prev) => {
-      if (!requestToReject?.id) return prev.slice(1);
-      return prev.filter((request) => request.id !== requestToReject.id);
-    });
+    setRequestQueue((previousQueue) =>
+      requestToReject?.id
+        ? withoutRequest(previousQueue, requestToReject.id)
+        : previousQueue.slice(1),
+    );
   };
 
   const rejectPassenger = async (notify = true) => {
     if (!activeTrip || incomingRequests.length === 0) return;
-    const incomingRequest = incomingRequests[0];
-    const passengerId = incomingRequest.passenger?.id || incomingRequest.passenger_id;
+    const currentIncomingRequest = incomingRequests[0];
+    const passengerId =
+      currentIncomingRequest.passenger?.id ||
+      currentIncomingRequest.passenger_id;
+
     if (!passengerId) {
-      setIncomingRequests((prev) => prev.slice(1));
+      dismissCurrentJoinRequest();
       return;
     }
+
     try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${activeTrip.id}/reject-passenger/${passengerId}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-      const data = await response.json();
-      if (response.ok) {
-        setActiveTrip(data);
-        setIncomingRequests((prev) => prev.slice(1));
-        if (notify) showAlert("Solicitud Rechazada", "Se ha notificado al pasajero.", "info");
-      } else {
-        if (notify) showAlert("Error", "Error al rechazar: " + (data.error || "Desconocido"), "error");
-        setIncomingRequests((prev) => prev.slice(1));
+      const { ok: isSuccessful, data: responsePayload } =
+        await rejectPassengerRequest(activeTrip.id, passengerId);
+
+      if (isSuccessful) {
+        // No confirmation alert: the driver just pressed the button, and the passenger's own app re-searches silently.
+        setActiveTrip(responsePayload);
+      } else if (notify) {
+        reportActionFailure("Error", responsePayload, "Error al rechazar");
       }
-    } catch (error) {
-      console.error("Error rejecting passenger:", error);
+    } catch (connectionError) {
+      console.error("Error rejecting passenger:", connectionError);
       if (notify) showAlert("Error", "Hubo un problema al procesar la solicitud.", "error");
-      setIncomingRequests((prev) => prev.slice(1));
     }
+    dismissCurrentJoinRequest();
   };
+  rejectPassengerRef.current = rejectPassenger;
 
   const handleRejectPassenger = () => rejectPassenger(true);
-  const handleExpirePassenger = () => rejectPassenger(false);
+  // Stable identity: IncomingRequestCard restarts its 15 s countdown whenever
+  // this callback changes, and this hook re-renders on every GPS update.
+  const handleExpirePassenger = useCallback(
+    () => rejectPassengerRef.current(false),
+    [],
+  );
 
-  const handleStartTrip = async () => {
-    if (!activeTrip) return;
-    try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${activeTrip.id}/start`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-        },
-      );
-      const data = await response.json();
-      if (response.ok) {
-        setActiveTrip(data);
-        showAlert("Viaje Iniciado", "¡Viaje iniciado!", "info");
-      } else {
-        showAlert(
-          "Error",
-          "Error al iniciar: " + (data.error || "Desconocido"),
-          "error",
-        );
+  const handleStartTrip = () =>
+    runExclusive(async () => {
+      if (!activeTrip) return false;
+      try {
+        const { ok: isSuccessful, data: responsePayload } =
+          await startTripRoute(activeTrip.id);
+
+        if (isSuccessful) {
+          setActiveTrip(responsePayload);
+          showAlert("Viaje Iniciado", "¡Viaje iniciado!", "info");
+        } else {
+          reportActionFailure("Error", responsePayload, "Error al iniciar");
+        }
+        return isSuccessful;
+      } catch (connectionError) {
+        reportConnectionFailure("Error al iniciar viaje:", connectionError);
+        return false;
       }
-    } catch (error) {
-      console.error(error);
-      showAlert("Error de Conexión", "Error de conexión.", "error");
-    }
-  };
+    });
 
-  const handleFinishTrip = async () => {
-    if (!activeTrip) return;
-    try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${activeTrip.id}/finish`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-        },
-      );
-      const data = await response.json();
-      if (response.ok) {
-        const finishedTrip = activeTrip;
+  const handleFinishTrip = () =>
+    runExclusive(async () => {
+      if (!activeTrip) return false;
+      try {
+        const { ok: isSuccessful, data: responsePayload } =
+          await finishTripRoute(activeTrip.id);
+
+        if (!isSuccessful) {
+          reportActionFailure("Error", responsePayload, "Error al finalizar");
+          return false;
+        }
+        const finishedTripInstance = activeTrip;
         resetTripState();
-        showAlert(
-          "¡Viaje Completado!",
-          "¡Viaje finalizado con éxito!",
-          "success",
-          {
-            onConfirm: () => setTripToRate(finishedTrip)
-          }
-        );
-      } else {
-        showAlert(
-          "Error",
-          "Error al finalizar: " + (data.error || "Desconocido"),
-          "error",
-        );
+        showAlert("¡Viaje Completado!", "¡Viaje finalizado con éxito!", "success", {
+          onConfirm: () => setTripToRate(finishedTripInstance),
+        });
+        return true;
+      } catch (connectionError) {
+        reportConnectionFailure("Error al finalizar viaje:", connectionError);
+        return false;
       }
-    } catch (error) {
-      console.error(error);
-      showAlert("Error de Conexión", "Error de conexión.", "error");
-    }
-  };
+    });
 
-  const handleBoardPassenger = async (passengerId) => {
-    if (!activeTrip) return;
-    try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${activeTrip.id}/board/${passengerId}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-        },
-      );
-      const data = await response.json();
-      if (response.ok) {
-        setActiveTrip(data);
-        showAlert(
-          "Pasajero a bordo",
-          "El pasajero ha subido al vehículo.",
-          "success",
-        );
-      } else {
-        showAlert(
-          "Error",
-          "Error al subir pasajero: " + (data.error || "Desconocido"),
-          "error",
-        );
+  /**
+   * Shared flow for the per-passenger mutations that answer with the
+   * updated trip.
+   */
+  const runPassengerAction = (apiCall, passengerId, messages) =>
+    runExclusive(async () => {
+      if (!activeTrip) return false;
+      try {
+        const { ok: isSuccessful, data: responsePayload } =
+          await apiCall(activeTrip.id, passengerId);
+
+        if (!isSuccessful) {
+          reportActionFailure("Error", responsePayload, messages.failure);
+          return false;
+        }
+        setActiveTrip(responsePayload);
+        showAlert(messages.successTitle, messages.successText, "success");
+        return true;
+      } catch (connectionError) {
+        reportConnectionFailure(messages.logContext, connectionError);
+        return false;
       }
-    } catch (error) {
-      console.error(error);
-      showAlert("Error de Conexión", "Error de conexión.", "error");
-    }
-  };
+    });
 
-  const handleDropOffPassenger = async (passengerId) => {
-    try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${activeTrip.id}/dropoff/${passengerId}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-        },
-      );
+  const handleBoardPassenger = (passengerId) =>
+    runPassengerAction(boardPassenger, passengerId, {
+      failure: "Error al subir pasajero",
+      successTitle: "Pasajero a bordo",
+      successText: "El pasajero ha subido al vehículo.",
+      logContext: "Error al abordar pasajero:",
+    });
 
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || "Error al bajar pasajero");
-      }
+  const handleDropOffPassenger = (passengerId) =>
+    runPassengerAction(dropOffPassenger, passengerId, {
+      failure: "Error al bajar pasajero",
+      successTitle: "Éxito",
+      successText: "Pasajero bajado con éxito",
+      logContext: "Error bajando pasajero:",
+    });
 
-      const data = await response.json();
-      setActiveTrip(data);
-      showAlert("Éxito", "Pasajero bajado con éxito", "success");
-    } catch (error) {
-      console.error("Error bajando pasajero:", error);
-      showAlert("Error", error.message, "error");
-    }
-  };
+  const handleCancelPassenger = (passengerId) =>
+    runPassengerAction(cancelPassengerTrip, passengerId, {
+      failure: "Error al cancelar pasajero",
+      successTitle: "Éxito",
+      successText: "Pasajero cancelado",
+      logContext: "Error cancelando pasajero:",
+    });
 
-  const handleCancelPassenger = async (passengerId) => {
-    try {
-      const response = await fetch(
-        `${API_ROUTES.TRIPS}/${activeTrip.id}/cancel-passenger/${passengerId}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-        },
-      );
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || "Error al cancelar pasajero");
-      }
-
-      const data = await response.json();
-      setActiveTrip(data);
-      showAlert("Éxito", "Pasajero cancelado", "success");
-    } catch (error) {
-      console.error("Error cancelando pasajero:", error);
-      showAlert("Error", error.message, "error");
-    }
-  };
-
-  const requestTrip = async (
+  const requestTrip = (
     ubicacion,
     destinoSeleccionado,
     distance,
     passengersCount = 1,
-    customOriginName = null
-  ) => {
-    try {
-      // Incrementar contador de intentos
-      setRequestAttempt((prev) => prev + 1);
+    customOriginName = null,
+  ) =>
+    runExclusive(async () => {
+      try {
+        setRequestAttempt((previousAttempt) => previousAttempt + 1);
+        setLastRequestParams({
+          ubicacion,
+          destinoSeleccionado,
+          distance,
+          passengersCount,
+          customOriginName,
+        });
 
-      // Guardar parámetros para reintentos
-      setLastRequestParams({
-        ubicacion,
-        destinoSeleccionado,
-        distance,
-        passengersCount,
-        customOriginName
-      });
+        const originAddress = await resolveOriginAddress(ubicacion, customOriginName);
+        const { ok: isSuccessful, status: httpStatus, data: responsePayload } =
+          await requestNewTrip(
+            buildTripCreationPayload({
+              location: ubicacion,
+              originAddress,
+              destination: destinoSeleccionado,
+              distance,
+              passengersCount,
+            }),
+          );
 
-      let originAddress = customOriginName || "Mi Ubicación Actual";
-      
-      if (originAddress === "Mi Ubicación Actual") {
-        try {
-          const [geocode] = await Location.reverseGeocodeAsync({
-            latitude: ubicacion.latitude,
-            longitude: ubicacion.longitude
-          });
-          if (geocode) {
-            const parts = [];
-            if (geocode.street) {
-               parts.push(`${geocode.street} ${geocode.streetNumber || ''}`.trim());
-            } else if (geocode.name) {
-               parts.push(geocode.name);
-            }
-            if (geocode.city) parts.push(geocode.city);
-            
-            if (parts.length > 0) {
-              originAddress = parts.join(', ');
-            }
-          }
-        } catch (err) {
-          console.warn("Error al obtener dirección del pasajero:", err);
+        if (httpStatus === HTTP_STATUS.TOO_MANY_REQUESTS) {
+          setIsSearching(false);
+          showAlert(
+            "Límite de solicitudes",
+            "Estás haciendo demasiadas solicitudes muy rápido. Por favor, espera un minuto e inténtalo de nuevo.",
+            "error",
+          );
+          return false;
         }
-      }
 
-      const payload = {
-        origin_lat: ubicacion.latitude,
-        origin_lng: ubicacion.longitude,
-        origin_address: originAddress,
-        destination_lat: destinoSeleccionado.latitude,
-        destination_lng: destinoSeleccionado.longitude,
-        destination_address:
-          destinoSeleccionado.name ||
-          destinoSeleccionado.nombre ||
-          destinoSeleccionado.address ||
-          "Destino Desconocido",
-        distance: distance,
-        passengers_count: passengersCount,
-      };
+        if (!isSuccessful) {
+          reportActionFailure("Error al solicitar", responsePayload, "Error al solicitar viaje");
+          setRequestAttempt(0);
+          return false;
+        }
 
-      const response = await fetch(`${API_ROUTES.TRIPS}/request`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
-
-      if (response.status === 429) {
-        setIsSearching(false);
-        showAlert(
-          "Límite de solicitudes",
-          "Estás haciendo demasiadas solicitudes muy rápido. Por favor, espera un minuto e inténtalo de nuevo.",
-          "error"
-        );
-        return;
-      }
-
-      const data = await response.json();
-
-      if (response.ok) {
-        // UPDATE: Guardar ID del viaje para poder cancelarlo
-        setLastRequestParams((prev) => ({ ...prev, tripId: data.id }));
-
+        setLastRequestParams((previousParams) => ({
+          ...previousParams,
+          tripId: responsePayload.id,
+        }));
+        // Expiry is the server's job: it retries the request a few times and then sends TripExpired.
+        // A local timer here would cancel the request first and the retries would never run.
         setIsSearching(true);
-
-        // Configurar timeout de 1 minuto para testing
-        const timeout = setTimeout(
-          () => {
-            // Resetear estado para mostrar mapa
-            setIsSearching(false);
-
-            // NOTIFICAR AL BACKEND QUE EXPIRÓ LA BÚSQUEDA
-            // Cancelamos la petición en el servidor silenciosamente para que
-            // desaparezca de la pantalla de los conductores.
-            fetch(`${API_ROUTES.TRIPS}/${data.id}/cancel`, {
-              method: "DELETE",
-              headers: {
-                Authorization: `Bearer ${token}`,
-                "Content-Type": "application/json",
-              },
-            }).catch((e) =>
-              console.log("Silently failed to cancel expired trip:", e),
-            );
-
-            // Usar el custom showAlert para que tenga callback con dos opciones
-            showAlert(
-              "Solicitud Expirada",
-              "¿Deseas intentar nuevamente?",
-              "warning",
-              {
-                confirmText: "Reintentar",
-                cancelText: "No",
-                onConfirm: () => {
-                  requestTrip(
-                    ubicacion,
-                    destinoSeleccionado,
-                    distance,
-                    passengersCount,
-                  );
-                },
-                onCancel: () => {
-                  setRequestAttempt(0);
-                },
-              },
-            );
-          },
-          1 * 60 * 1000,
-        ); // 1 minuto
-
-        tripTimeoutRef.current = timeout;
         return true;
-      } else {
-        showAlert(
-          "Error al solicitar",
-          "Error al solicitar viaje: " + (data.message || "Desconocido"),
-          "error",
-        );
+      } catch (connectionError) {
+        console.error("Error en la petición de solicitar viaje:", connectionError);
+        showAlert("Error de Conexión", "No se pudo conectar con el servidor.", "error");
         setRequestAttempt(0);
         return false;
       }
-    } catch (error) {
-      console.error(error);
-      showAlert(
-        "Error de Conexión",
-        "No se pudo conectar con el servidor.",
-        "error",
-      );
-      setRequestAttempt(0);
-      return false;
+    });
+
+  /**
+   * Server-side retries recreate the request under a new id, so the id this screen remembers may belong to a
+   * trip that was already superseded: cancelling it would "succeed" while the live request stays active and
+   * blocks the passenger with "ya tienes un viaje activo".
+   */
+  const resolveLiveTripId = async (rememberedTripId) => {
+    try {
+      const { ok: isSuccessful, data: currentTripData } = await fetchCurrentActiveTrip();
+      return (isSuccessful && currentTripData?.trip?.id) || rememberedTripId;
+    } catch (lookupError) {
+      console.error("No se pudo consultar el viaje activo antes de cancelar:", lookupError);
+      return rememberedTripId;
     }
   };
 
-  const cancelTrip = async (reason = null) => {
-    try {
-      if (tripTimeoutRef.current) {
-        clearTimeout(tripTimeoutRef.current);
-        tripTimeoutRef.current = null;
-      }
+  /**
+   * Local state is only cleared once the server confirms the cancellation,
+   * otherwise the app would show "no trip" while the backend keeps one alive.
+   */
+  const cancelTrip = (reason = null) =>
+    runExclusive(async () => {
+      const rememberedTripId = activeTrip?.id || lastRequestParams?.tripId;
+      const tripIdToCancel = rememberedTripId ? await resolveLiveTripId(rememberedTripId) : null;
 
-      const tripIdToCancel =
-        (activeTrip && activeTrip.id) ||
-        (lastRequestParams && lastRequestParams.tripId);
-
-      // Si hay una solicitud activa, enviar al backend
       if (tripIdToCancel) {
-        const payload = reason ? JSON.stringify({ reason }) : undefined;
-        const response = await fetch(
-          `${API_ROUTES.TRIPS}/${tripIdToCancel}/cancel`,
-          {
-            method: "DELETE",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: payload,
-          },
-        );
-
-        if (response.ok) {
-          // Opcionalmente podrías añadir lógica si es exitoso
-        } else {
-          console.error("Error al cancelar el viaje en el servidor.");
+        try {
+          const { ok: isSuccessful, status: httpStatus, data: responsePayload } =
+            await cancelTripRequest(tripIdToCancel, reason);
+          // 404 means the trip no longer exists server-side: nothing left to cancel.
+          if (!isSuccessful && httpStatus !== HTTP_STATUS.NOT_FOUND) {
+            reportActionFailure("Error", responsePayload, "No se pudo cancelar el viaje");
+            return false;
+          }
+        } catch (connectionError) {
+          reportConnectionFailure("Error al cancelar:", connectionError);
+          return false;
         }
       }
 
-      setActiveTrip(null);
-      setIsSearching(false);
-      setRequestAttempt(0);
-      setLastRequestParams(null);
-    } catch (error) {
-      console.error("Error al cancelar:", error);
-      setActiveTrip(null);
-      setIsSearching(false);
-      setRequestAttempt(0);
-      setLastRequestParams(null);
-    }
-  };
+      resetTripState();
+      return true;
+    });
 
   return {
     requestQueue,
     activeTrip,
     isSearching,
+    isActionInFlight,
     requestAttempt,
     tripToRate,
     setTripToRate,
